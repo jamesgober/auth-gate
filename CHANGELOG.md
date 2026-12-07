@@ -13,6 +13,19 @@
 
 ---
 
+## [0.5.2] - 2026-12-06
+
+### Added
+
+- `SignalKind::CsrfForged` (`access.csrf.forged`, scored like a forged
+  session token) and `SignalKind::CsrfStale` (`access.csrf.stale`, benign),
+  so detection can tell a forged form from an old tab. `CsrfRejected` stays
+  for everything in between (no token, a malformed one, an unknown key).
+
+See [`docs/release/v0.5.2.md`](./docs/release/v0.5.2.md).
+
+---
+
 ## [0.5.1] - 2026-11-25
 
 ### Fixed

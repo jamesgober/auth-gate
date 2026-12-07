@@ -77,8 +77,16 @@ pub enum SignalKind {
     /// Authorization refused a request (many across object ids look like
     /// enumeration).
     AccessDenied,
-    /// A state-changing request failed its CSRF check.
+    /// A state-changing request failed its CSRF check for a reason that is
+    /// neither a forgery nor a stale tab (no token, a malformed one, an
+    /// unknown key).
     CsrfRejected,
+    /// A CSRF check failed the way a forgery does: a bad signature, a
+    /// cross-site request, a token replayed or for another action.
+    CsrfForged,
+    /// A CSRF token from an old tab: expired, from the session before a
+    /// sign-in, or older than the one-time store's memory. Benign.
+    CsrfStale,
 }
 
 impl SignalKind {
@@ -105,6 +113,8 @@ impl SignalKind {
             Self::BannedSession => 1301,
             Self::AccessDenied => 1401,
             Self::CsrfRejected => 1402,
+            Self::CsrfForged => 1403,
+            Self::CsrfStale => 1404,
         }
     }
 
@@ -131,6 +141,8 @@ impl SignalKind {
             Self::BannedSession => "auth.session.banned",
             Self::AccessDenied => "access.denied",
             Self::CsrfRejected => "access.csrf.rejected",
+            Self::CsrfForged => "access.csrf.forged",
+            Self::CsrfStale => "access.csrf.stale",
         }
     }
 
@@ -152,14 +164,17 @@ impl SignalKind {
     #[must_use]
     pub const fn score(self) -> u16 {
         match self {
-            Self::UnknownSession | Self::ExpiredSession | Self::RetiredKeyToken => 1,
+            Self::UnknownSession
+            | Self::ExpiredSession
+            | Self::RetiredKeyToken
+            | Self::CsrfStale => 1,
             Self::AccessDenied => 2,
             Self::StaleToken | Self::SignInFailed | Self::SignInUnknown => 3,
             Self::FactorFailed | Self::SignInBlocked | Self::PasskeyFailed => 5,
             Self::MalformedToken | Self::AccountLocked | Self::CsrfRejected => 10,
             Self::ClientChanged | Self::FactorReplayed => 15,
             Self::ReplayedToken | Self::BannedSession => 30,
-            Self::ForgedToken | Self::PasskeyCloned => 40,
+            Self::ForgedToken | Self::PasskeyCloned | Self::CsrfForged => 40,
         }
     }
 
@@ -167,14 +182,17 @@ impl SignalKind {
     #[must_use]
     pub const fn severity(self) -> u8 {
         match self {
-            Self::UnknownSession | Self::ExpiredSession | Self::RetiredKeyToken => 10,
+            Self::UnknownSession
+            | Self::ExpiredSession
+            | Self::RetiredKeyToken
+            | Self::CsrfStale => 10,
             Self::AccessDenied => 15,
             Self::StaleToken | Self::SignInFailed | Self::SignInUnknown => 20,
             Self::FactorFailed | Self::SignInBlocked | Self::PasskeyFailed => 35,
             Self::MalformedToken | Self::AccountLocked | Self::CsrfRejected => 40,
             Self::ClientChanged | Self::FactorReplayed => 55,
             Self::ReplayedToken | Self::BannedSession => 75,
-            Self::ForgedToken | Self::PasskeyCloned => 85,
+            Self::ForgedToken | Self::PasskeyCloned | Self::CsrfForged => 85,
         }
     }
 }
@@ -332,5 +350,29 @@ impl SignalSink for Fanout {
 impl core::fmt::Debug for Fanout {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "Fanout({} sinks)", self.0.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csrf_kinds_are_distinct_and_ranked() {
+        let kinds = [
+            SignalKind::CsrfRejected,
+            SignalKind::CsrfForged,
+            SignalKind::CsrfStale,
+        ];
+        for (i, a) in kinds.iter().enumerate() {
+            for b in &kinds[i + 1..] {
+                assert_ne!(a.id(), b.id());
+                assert_ne!(a.path(), b.path());
+            }
+        }
+        assert!(SignalKind::CsrfForged.score() > SignalKind::CsrfRejected.score());
+        assert!(SignalKind::CsrfStale.score() < SignalKind::CsrfRejected.score());
+        let forged = SignalKind::ForgedToken.severity();
+        assert_eq!(SignalKind::CsrfForged.severity(), forged);
     }
 }
