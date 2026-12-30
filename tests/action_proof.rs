@@ -252,6 +252,31 @@ fn the_counter_must_move_forward() {
 }
 
 #[test]
+fn a_passkey_that_keeps_no_counter_is_accepted() {
+    // Synced passkeys report 0 every time.
+    let w = world();
+    let o = owner(&w, "a@x.io", 1);
+    for _ in 0..3 {
+        let ch = w.gate.action_challenge(o.user, session(1), ACTION).unwrap();
+        assert_eq!(
+            check(&w, &o, session(1), ACTION, &sign(&o, &ch, 0, VERIFIED)),
+            Ok(())
+        );
+    }
+    // Once it has counted, 0 is a step back.
+    let ch = w.gate.action_challenge(o.user, session(1), ACTION).unwrap();
+    assert_eq!(
+        check(&w, &o, session(1), ACTION, &sign(&o, &ch, 3, VERIFIED)),
+        Ok(())
+    );
+    let ch = w.gate.action_challenge(o.user, session(1), ACTION).unwrap();
+    assert_eq!(
+        check(&w, &o, session(1), ACTION, &sign(&o, &ch, 0, VERIFIED)),
+        passkey(PasskeyError::CounterRegressed)
+    );
+}
+
+#[test]
 fn the_count_has_its_own_budget_and_never_locks_the_account() {
     let w = world();
     let o = owner(&w, "a@x.io", 1);

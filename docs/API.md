@@ -18,7 +18,7 @@ Everything is re-exported at the crate root; `webauthn` holds the WebAuthn parse
 | `check_totp(user, code, &Presented) -> Result<(), Failure>` | a fresh code from a signed-in account (before a dangerous action), on its own count (`STEP_UP_CHECKS` per `STEP_UP_PERIOD`) |
 | `passkey_registration`, `register_passkey`, `passkey_challenge` | passkeys |
 | `action_challenge(user, SessionId, action) -> Result<Challenge>` | a challenge for a passkey proof of one action: once, for `ACTION_PROOF_TTL` (60 s), bound to the account, the session and the action text |
-| `check_passkey(user, SessionId, action, &RelyingParty, Assertion, &Presented) -> Result<(), Failure>` | the proof: user verification required, the account's own passkey, the counter moving forward; `ACTION_PROOF_CHECKS` per `STEP_UP_PERIOD`, never a lock |
+| `check_passkey(user, SessionId, action, &RelyingParty, Assertion, &Presented) -> Result<(), Failure>` | the proof: user verification required, the account's own passkey, the counter moving forward (0 after 0 accepted: synced passkeys keep none); `ACTION_PROOF_CHECKS` per `STEP_UP_PERIOD`, never a lock |
 | `device_token(&Verified) -> Result<DeviceToken>` | the known-browser cookie for a sign-in that passed (`Presented::device` brings it back) |
 | `peer_trust`, `throttle_policy` | how the sign-in limits run |
 | `forget_known_addresses(UserId) -> Result<()>` | forget the addresses an account signed in from (personal data, kept as keyed digests); call it when deleting the account |

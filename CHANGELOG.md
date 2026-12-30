@@ -21,6 +21,15 @@
   `ACTION_PROOF_CHECKS` per `STEP_UP_PERIOD`, a count of its own that never
   locks the account.
 - `PASSKEY_ALGORITHMS`, the COSE ids to put in `pubKeyCredParams`.
+- The `IdentityStore::advance_sign_count` docs say why 0 after 0 must be
+  accepted (synced passkeys keep no counter) and that the compare and
+  store must be one step.
+
+### Changed (0.6.1)
+
+- The labels hashed under the challenge key each end with a zero byte, so
+  none is the beginning of another. At the upgrade, a code step that is
+  pending and the current `check_totp` count start afresh once.
 
 ### Changed
 

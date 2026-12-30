@@ -1588,7 +1588,9 @@ impl AuthGate {
     /// same account, session and `action`. The person must have been
     /// verified (a PIN, a face, a fingerprint), not just touched the key,
     /// whatever the [`RelyingParty`] says; the passkey must be the
-    /// account's own; its signature counter must move forward; and the
+    /// account's own; its signature counter must move forward, except that
+    /// a passkey that always reports 0 (synced passkeys keep no counter) is
+    /// accepted, as [`IdentityStore::advance_sign_count`] says; and the
     /// challenge works once. [`ACTION_PROOF_CHECKS`] per [`STEP_UP_PERIOD`]
     /// are checked for an account; past that it refuses unchecked, and never
     /// locks the account.

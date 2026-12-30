@@ -133,7 +133,7 @@ gate.check_passkey(member.user(), member.session_id(), "delete project 42", &rp,
 ```
 
 - The challenge works once, for a minute, and only for that account, session and action text.
-- The person must be verified (a PIN, a face, a fingerprint), not just touch the key, and the passkey must be the account's own. Its signature counter must move forward.
+- The person must be verified (a PIN, a face, a fingerprint), not just touch the key, and the passkey must be the account's own. Its signature counter must move forward, except that a passkey that always reports 0 is accepted: synced passkeys keep no counter. An own `IdentityStore` must accept 0 after 0 in `advance_sign_count`.
 - Each account gets 10 checks per 15 minutes, a count of their own, apart from sign-in and from `check_totp`. It never locks the account.
 - At registration, put `PASSKEY_ALGORITHMS` in `pubKeyCredParams`, so the browser only offers keys the gate accepts.
 
