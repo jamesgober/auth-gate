@@ -1179,6 +1179,90 @@ impl AuthGate {
         Ok(self.identities.advance_totp(user, step)?)
     }
 
+    /// Ask a signed-in account for a fresh authenticator code, for example
+    /// before a dangerous action. Wrong codes count exactly as they do at
+    /// sign-in: the same limit, window and lock, shared with the sign-in
+    /// counter. A code works once (a second request with the same code is
+    /// refused, even when both arrive together), and recovery codes are not
+    /// accepted here. Every refusal shows the same
+    /// [`message`](Failure::message); [`Failure::reason`] is for audit.
+    ///
+    /// This is for an account with a confirmed authenticator. Enrolment
+    /// uses [`confirm_totp`](Self::confirm_totp).
+    ///
+    /// ```
+    /// # use auth_gate::*;
+    /// # use std::sync::Arc;
+    /// # let clock = Arc::new(ManualClock::new(UnixTime::from_secs(1_700_000_000)));
+    /// # let gate = AuthGate::builder(GateKeys::derive(&[7; 32]).unwrap())
+    /// #     .password_policy(PasswordPolicy::insecure_for_tests())
+    /// #     .clock(clock.clone())
+    /// #     .build()
+    /// #     .unwrap();
+    /// # let user = gate.create_account("a@example.com", "correct horse battery staple", Standing::Active, &[]).unwrap();
+    /// # let secret = gate.enroll_totp(user).unwrap();
+    /// # assert!(gate.confirm_totp(user, &totp_now(&secret, gate.now()).unwrap()).unwrap());
+    /// # clock.advance(std::time::Duration::from_secs(30));
+    /// # let code = totp_now(&secret, gate.now()).unwrap();
+    /// match gate.check_totp(user, &code, &Presented::new()) {
+    ///     Ok(()) => { /* go ahead with the action */ }
+    ///     Err(refused) => println!("{}", refused.message()),
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// A [`Failure`]: [`FailureReason::WrongCode`], [`Replayed`](FailureReason::Replayed),
+    /// [`Locked`](FailureReason::Locked), [`Banned`](FailureReason::Banned),
+    /// [`UnknownAccount`](FailureReason::UnknownAccount) or
+    /// [`Unavailable`](FailureReason::Unavailable).
+    pub fn check_totp(&self, user: UserId, code: &str, p: &Presented<'_>) -> Result<(), Failure> {
+        let refuse = |reason| Err(Failure { reason });
+        let now = self.clock.now();
+        let account = match self.identities.account(user) {
+            Ok(Some(a)) => a,
+            Ok(None) => return refuse(FailureReason::UnknownAccount),
+            Err(_) => return refuse(FailureReason::Unavailable),
+        };
+        // Counted before it is checked, as at sign-in: the store's atomic
+        // increment is the gate, so codes sent together cannot all be tried
+        // past the limit.
+        let attempt = match self.attempt(&account, p, now) {
+            Ok(a) => a,
+            Err(_) => return refuse(FailureReason::Unavailable),
+        };
+        if blocked(&account, now) || attempt == Attempt::OverLimit {
+            self.report(SignalKind::SignInBlocked, 90, p, Some(user), None, now);
+            return refuse(if account.standing.ends_sessions(now) {
+                FailureReason::Banned
+            } else {
+                FailureReason::Locked
+            });
+        }
+        let step = account
+            .totp
+            .as_ref()
+            .filter(|t| t.confirmed)
+            .and_then(|t| otp::totp_check(&t.secret, code, now));
+        let Some(step) = step else {
+            self.failed_attempt(&account, attempt, p, now, SignalKind::FactorFailed);
+            return refuse(FailureReason::WrongCode);
+        };
+        // The store moves the last used step forward only if this one is
+        // newer, in one step: of two requests with one code, one wins.
+        match self.identities.advance_totp(user, step) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.report(SignalKind::FactorReplayed, 80, p, Some(user), None, now);
+                self.failed_attempt(&account, attempt, p, now, SignalKind::FactorFailed);
+                return refuse(FailureReason::Replayed);
+            }
+            Err(_) => return refuse(FailureReason::Unavailable),
+        }
+        let _ = self.identities.clear_failures(user);
+        Ok(())
+    }
+
     /// Remove TOTP.
     ///
     /// # Errors

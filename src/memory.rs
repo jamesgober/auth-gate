@@ -374,125 +374,6 @@ impl SessionStore for MemorySessions {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::{
-        sync::{Arc, Barrier, mpsc},
-        time::Duration,
-    };
-
-    use super::*;
-    use crate::{id::SessionId, record::Bindings, record::Payload, standing::StandingSnapshot};
-
-    fn record(user: UserId, now: UnixTime) -> SessionRecord {
-        SessionRecord {
-            id: SessionId::from_bytes([1; 16]),
-            user,
-            created: now,
-            last_seen: now,
-            idle_until: now + Duration::from_secs(3600),
-            absolute_until: now + Duration::from_secs(3600),
-            recheck_at: now + Duration::from_secs(300),
-            standing: StandingSnapshot::default(),
-            bindings: Bindings::default(),
-            factor_at: None,
-            payload: Payload::EMPTY,
-        }
-    }
-
-    fn digest(i: u64) -> TokenDigest {
-        let mut b = [0u8; 32];
-        b[..8].copy_from_slice(&i.to_le_bytes());
-        b[8..16].copy_from_slice(&i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
-        TokenDigest::from_bytes(b)
-    }
-
-    /// Made deterministic: the insert stops between indexing the
-    /// session and writing it, and `end_all` (a password change, a role
-    /// change, sign out everywhere) is started at exactly that point. It
-    /// must wait for the insert and then end the session. Before the fix
-    /// it ran in the gap and left a live session no index could find.
-    #[test]
-    fn test_insert_paused_mid_write_end_all_still_ends_it() {
-        let now = UnixTime::from_secs(1_700_000_000);
-        let store = Arc::new(MemorySessions::new());
-        let user = UserId::from_u128(7);
-        let at_gap = Arc::new(Barrier::new(2));
-        let resume = Arc::new(Barrier::new(2));
-        let (a, b) = (at_gap.clone(), resume.clone());
-        store.set_hook(Some(Arc::new(move || {
-            a.wait();
-            b.wait();
-        })));
-        let inserter = {
-            let store = store.clone();
-            std::thread::spawn(move || store.insert(digest(1), record(user, now)).unwrap())
-        };
-        at_gap.wait();
-        store.set_hook(None);
-        let (tx, rx) = mpsc::channel();
-        let revoker = {
-            let store = store.clone();
-            std::thread::spawn(move || {
-                let n = store.end_all(user, EndReason::RevokedAll, now).unwrap();
-                tx.send(n).unwrap();
-            })
-        };
-        // The revocation cannot finish while the insert is mid-write.
-        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
-        resume.wait();
-        inserter.join().unwrap();
-        revoker.join().unwrap();
-        assert_eq!(rx.recv().unwrap(), 1, "the new session was ended");
-        assert!(matches!(store.find(&digest(1)).unwrap(), Found::Ended(_)));
-        assert!(store.sessions_of(user).unwrap().is_empty());
-        assert_eq!(store.live(), 0);
-    }
-
-    /// tombstones are bounded too.
-    #[test]
-    fn test_tombstones_are_bounded_by_capacity() {
-        let now = UnixTime::from_secs(1_700_000_000);
-        let store = MemorySessions::with_limits(4, 1, 24 * 3600 * 1000);
-        let user = UserId::from_u128(7);
-        for i in 0..20_000u64 {
-            store.insert(digest(i), record(user, now)).unwrap();
-        }
-        assert_eq!(store.live(), 1);
-        assert!(store.entries() <= 5, "held {}", store.entries());
-        assert!(matches!(
-            store.find(&digest(19_999)).unwrap(),
-            Found::Live(_)
-        ));
-        assert!(matches!(
-            store.find(&digest(19_998)).unwrap(),
-            Found::Ended(_)
-        ));
-        assert!(matches!(store.find(&digest(0)).unwrap(), Found::Unknown));
-    }
-
-    /// the live count is kept, not summed per insert.
-    #[test]
-    fn test_live_count_follows_every_path() {
-        let now = UnixTime::from_secs(1_700_000_000);
-        let store = MemorySessions::with_limits(100, 2, 1000);
-        for i in 0..10u64 {
-            store
-                .insert(digest(i), record(UserId::from_u128(u128::from(i % 3)), now))
-                .unwrap();
-        }
-        assert_eq!(store.live(), 6, "two per account, three accounts");
-        store.end(&digest(9), EndReason::SignedOut, now).unwrap();
-        assert_eq!(store.live(), 5);
-        store
-            .end_all(UserId::from_u128(1), EndReason::RevokedAll, now)
-            .unwrap();
-        assert_eq!(store.live(), 3);
-        assert!(store.purge(now + Duration::from_secs(7200)) >= 3);
-        assert_eq!(store.live(), 0);
-    }
-}
-
 #[derive(Debug)]
 struct Row {
     account: Account,
@@ -786,5 +667,124 @@ impl IdentityStore for MemoryIdentities {
             inner.by_credential.remove(credential);
         }
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{Arc, Barrier, mpsc},
+        time::Duration,
+    };
+
+    use super::*;
+    use crate::{id::SessionId, record::Bindings, record::Payload, standing::StandingSnapshot};
+
+    fn record(user: UserId, now: UnixTime) -> SessionRecord {
+        SessionRecord {
+            id: SessionId::from_bytes([1; 16]),
+            user,
+            created: now,
+            last_seen: now,
+            idle_until: now + Duration::from_secs(3600),
+            absolute_until: now + Duration::from_secs(3600),
+            recheck_at: now + Duration::from_secs(300),
+            standing: StandingSnapshot::default(),
+            bindings: Bindings::default(),
+            factor_at: None,
+            payload: Payload::EMPTY,
+        }
+    }
+
+    fn digest(i: u64) -> TokenDigest {
+        let mut b = [0u8; 32];
+        b[..8].copy_from_slice(&i.to_le_bytes());
+        b[8..16].copy_from_slice(&i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+        TokenDigest::from_bytes(b)
+    }
+
+    /// Made deterministic: the insert stops between indexing the
+    /// session and writing it, and `end_all` (a password change, a role
+    /// change, sign out everywhere) is started at exactly that point. It
+    /// must wait for the insert and then end the session. Before the fix
+    /// it ran in the gap and left a live session no index could find.
+    #[test]
+    fn test_insert_paused_mid_write_end_all_still_ends_it() {
+        let now = UnixTime::from_secs(1_700_000_000);
+        let store = Arc::new(MemorySessions::new());
+        let user = UserId::from_u128(7);
+        let at_gap = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        let (a, b) = (at_gap.clone(), resume.clone());
+        store.set_hook(Some(Arc::new(move || {
+            a.wait();
+            b.wait();
+        })));
+        let inserter = {
+            let store = store.clone();
+            std::thread::spawn(move || store.insert(digest(1), record(user, now)).unwrap())
+        };
+        at_gap.wait();
+        store.set_hook(None);
+        let (tx, rx) = mpsc::channel();
+        let revoker = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let n = store.end_all(user, EndReason::RevokedAll, now).unwrap();
+                tx.send(n).unwrap();
+            })
+        };
+        // The revocation cannot finish while the insert is mid-write.
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        resume.wait();
+        inserter.join().unwrap();
+        revoker.join().unwrap();
+        assert_eq!(rx.recv().unwrap(), 1, "the new session was ended");
+        assert!(matches!(store.find(&digest(1)).unwrap(), Found::Ended(_)));
+        assert!(store.sessions_of(user).unwrap().is_empty());
+        assert_eq!(store.live(), 0);
+    }
+
+    /// tombstones are bounded too.
+    #[test]
+    fn test_tombstones_are_bounded_by_capacity() {
+        let now = UnixTime::from_secs(1_700_000_000);
+        let store = MemorySessions::with_limits(4, 1, 24 * 3600 * 1000);
+        let user = UserId::from_u128(7);
+        for i in 0..20_000u64 {
+            store.insert(digest(i), record(user, now)).unwrap();
+        }
+        assert_eq!(store.live(), 1);
+        assert!(store.entries() <= 5, "held {}", store.entries());
+        assert!(matches!(
+            store.find(&digest(19_999)).unwrap(),
+            Found::Live(_)
+        ));
+        assert!(matches!(
+            store.find(&digest(19_998)).unwrap(),
+            Found::Ended(_)
+        ));
+        assert!(matches!(store.find(&digest(0)).unwrap(), Found::Unknown));
+    }
+
+    /// the live count is kept, not summed per insert.
+    #[test]
+    fn test_live_count_follows_every_path() {
+        let now = UnixTime::from_secs(1_700_000_000);
+        let store = MemorySessions::with_limits(100, 2, 1000);
+        for i in 0..10u64 {
+            store
+                .insert(digest(i), record(UserId::from_u128(u128::from(i % 3)), now))
+                .unwrap();
+        }
+        assert_eq!(store.live(), 6, "two per account, three accounts");
+        store.end(&digest(9), EndReason::SignedOut, now).unwrap();
+        assert_eq!(store.live(), 5);
+        store
+            .end_all(UserId::from_u128(1), EndReason::RevokedAll, now)
+            .unwrap();
+        assert_eq!(store.live(), 3);
+        assert!(store.purge(now + Duration::from_secs(7200)) >= 3);
+        assert_eq!(store.live(), 0);
     }
 }
