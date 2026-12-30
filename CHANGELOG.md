@@ -11,6 +11,56 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Sign-in limits in place of the account lock. Every limit counts a place
+  before the password is checked, and a right password gives its places
+  back.
+  - One address and one name: 5 failures in 15 minutes pause the pair,
+    doubling up to a day. IPv6 counts by /64, and by /48 with 20.
+  - One address across every name: 50 failures in 15 minutes (200 for an
+    IPv6 /48). A right password gives back only its own place.
+  - The name alone never locks: after 20 failures in 15 minutes its checks
+    are rationed. Addresses that haven't failed on it get one every 30
+    seconds, and those that have share one every 2 minutes.
+  - An address the account signed in from (IPv4 /24 or IPv6 /48, after
+    every factor passed) has its own allowance of 5 failures under
+    pressure. The last 5 are kept as keyed digests for 90 days, and a
+    password change forgets them. `forget_known_addresses` removes them
+    when an account is deleted.
+  - A browser that signed in before has its own allowance of 5 failures,
+    shown by a signed cookie, and signs in the normal way past it.
+  - Codes at sign-in: 10 wrong codes an hour lock the code step for an
+    hour, doubling, per account; a known browser has its own count.
+    Recovery codes (10 an hour) and passkeys still work.
+- The limits by address count only with `PeerTrust::Real`. The default,
+  `PeerTrust::Unknown`, leaves them off and reports
+  `SignalKind::AddressesNotTrusted` once when the gate is built.
+- `FAILURE_MESSAGE` reads "That didn't work. If you're sure, wait a minute
+  or use a browser you've signed in with before.", for every refusal.
+- A right step-up code no longer clears anything on the sign-in side.
+- `IdentityStore::record_failure`, `record_unknown_failure`, `lock_until`
+  and `clear_failures` are no longer called; they leave the trait in 0.7.
+  A lock set by an older version is still honoured until it runs out.
+
+### Added
+
+- `PeerTrust`, `ThrottlePolicy`, `Limit`, `Backoff`, the `ThrottleStore`
+  trait with `ThrottleKey`, `ThrottleKind`, `Pool` and `Place`, and
+  `MemoryThrottle` (four bounded maps, so names without an account never
+  push out the keys of real ones).
+- `AuthGateBuilder::throttle_policy`, `throttle_store` and `peer_trust`;
+  `AuthGate::throttle_policy`, `peer_trust` and `device_token`.
+- `DeviceToken`, `DEVICE_TTL` and `Presented::device`.
+- `FailureReason::Throttled` and `FailureReason::CodeStepLocked`.
+- Signals: `SignInThrottled`, `SourcePaused`, `NameUnderPressure`,
+  `DevicePaused`, `AddressShared`, `AddressesNotTrusted` and
+  `CodeStepLocked`.
+
+### Removed
+
+- `LockoutPolicy` and `AuthGateBuilder::lockout_policy`.
+
 ---
 
 ## [0.5.4] - 2026-12-30

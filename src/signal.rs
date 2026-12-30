@@ -62,12 +62,38 @@ pub enum SignalKind {
     SignInUnknown,
     /// A sign-in for a locked or banned account.
     SignInBlocked,
-    /// An account was locked after repeated failures.
+    /// An account was locked after repeated failures (before 0.6; kept for
+    /// stores and tools that still report it).
     AccountLocked,
+    /// A sign-in was refused unchecked by the sign-in limits: its address
+    /// or pair is paused, or the name's ration was empty.
+    SignInThrottled,
+    /// An address, or an address and a name together, went past its limit
+    /// and is paused.
+    SourcePaused,
+    /// A name went past its failures and its checks are rationed. Nobody
+    /// is locked out; somebody is guessing at it.
+    NameUnderPressure,
+    /// A known browser went past its own allowance and signs in the normal
+    /// way for a while (a copied cookie, or a forgotten password).
+    DevicePaused,
+    /// Nine in ten of at least a hundred sign-in requests in 15 minutes came
+    /// from one address:
+    /// the address is likely a proxy's, and
+    /// [`PeerTrust::Real`](crate::PeerTrust::Real) is set wrongly. Check the
+    /// proxy settings.
+    AddressShared,
+    /// The gate was built without [`PeerTrust::Real`](crate::PeerTrust::Real):
+    /// the limits by address are off. Reported once, when the gate is built.
+    AddressesNotTrusted,
     /// A wrong second-factor code.
     FactorFailed,
     /// A second-factor code or challenge used twice.
     FactorReplayed,
+    /// The code step at sign-in locked for an account (or a known browser)
+    /// after too many wrong codes. Whoever got there knew the password:
+    /// tell the owner "somebody has your password, change it".
+    CodeStepLocked,
     /// A passkey ceremony refused.
     PasskeyFailed,
     /// A passkey's signature counter went backwards (a cloned key).
@@ -106,9 +132,16 @@ impl SignalKind {
             Self::SignInUnknown => 1102,
             Self::SignInBlocked => 1103,
             Self::AccountLocked => 1104,
+            Self::SignInThrottled => 1105,
+            Self::SourcePaused => 1106,
+            Self::NameUnderPressure => 1107,
+            Self::DevicePaused => 1108,
+            Self::AddressShared => 1109,
+            Self::AddressesNotTrusted => 1110,
             Self::FactorFailed => 1201,
             Self::FactorReplayed => 1202,
             Self::PasskeyFailed => 1203,
+            Self::CodeStepLocked => 1205,
             Self::PasskeyCloned => 1204,
             Self::BannedSession => 1301,
             Self::AccessDenied => 1401,
@@ -134,9 +167,16 @@ impl SignalKind {
             Self::SignInUnknown => "auth.signin.unknown_account",
             Self::SignInBlocked => "auth.signin.blocked",
             Self::AccountLocked => "auth.account.locked",
+            Self::SignInThrottled => "auth.signin.throttled",
+            Self::SourcePaused => "auth.signin.source_paused",
+            Self::NameUnderPressure => "auth.signin.name_pressure",
+            Self::DevicePaused => "auth.signin.device_paused",
+            Self::AddressShared => "auth.signin.address_shared",
+            Self::AddressesNotTrusted => "auth.config.addresses_not_trusted",
             Self::FactorFailed => "auth.factor.failed",
             Self::FactorReplayed => "auth.factor.replay",
             Self::PasskeyFailed => "auth.passkey.failed",
+            Self::CodeStepLocked => "auth.factor.locked",
             Self::PasskeyCloned => "auth.passkey.cloned",
             Self::BannedSession => "auth.session.banned",
             Self::AccessDenied => "access.denied",
@@ -150,8 +190,15 @@ impl SignalKind {
     #[must_use]
     pub const fn category(self) -> Category {
         match self {
-            Self::SignInFailed | Self::SignInUnknown | Self::FactorFailed => Category::Abuse,
+            Self::SignInFailed
+            | Self::SignInUnknown
+            | Self::FactorFailed
+            | Self::SignInThrottled
+            | Self::SourcePaused
+            | Self::NameUnderPressure => Category::Abuse,
             Self::AccountLocked
+            | Self::AddressShared
+            | Self::AddressesNotTrusted
             | Self::BannedSession
             | Self::SignInBlocked
             | Self::AccessDenied => Category::Policy,
@@ -164,16 +211,23 @@ impl SignalKind {
     #[must_use]
     pub const fn score(self) -> u16 {
         match self {
+            Self::AddressShared | Self::AddressesNotTrusted => 0,
             Self::UnknownSession
             | Self::ExpiredSession
             | Self::RetiredKeyToken
             | Self::CsrfStale => 1,
             Self::AccessDenied => 2,
-            Self::StaleToken | Self::SignInFailed | Self::SignInUnknown => 3,
+            Self::StaleToken | Self::SignInFailed | Self::SignInUnknown | Self::SignInThrottled => {
+                3
+            }
             Self::FactorFailed | Self::SignInBlocked | Self::PasskeyFailed => 5,
-            Self::MalformedToken | Self::AccountLocked | Self::CsrfRejected => 10,
-            Self::ClientChanged | Self::FactorReplayed => 15,
-            Self::ReplayedToken | Self::BannedSession => 30,
+            Self::MalformedToken
+            | Self::AccountLocked
+            | Self::CsrfRejected
+            | Self::SourcePaused
+            | Self::NameUnderPressure => 10,
+            Self::ClientChanged | Self::FactorReplayed | Self::DevicePaused => 15,
+            Self::ReplayedToken | Self::BannedSession | Self::CodeStepLocked => 30,
             Self::ForgedToken | Self::PasskeyCloned | Self::CsrfForged => 40,
         }
     }
@@ -185,13 +239,21 @@ impl SignalKind {
             Self::UnknownSession
             | Self::ExpiredSession
             | Self::RetiredKeyToken
-            | Self::CsrfStale => 10,
+            | Self::CsrfStale
+            | Self::AddressesNotTrusted => 10,
             Self::AccessDenied => 15,
-            Self::StaleToken | Self::SignInFailed | Self::SignInUnknown => 20,
+            Self::StaleToken | Self::SignInFailed | Self::SignInUnknown | Self::SignInThrottled => {
+                20
+            }
             Self::FactorFailed | Self::SignInBlocked | Self::PasskeyFailed => 35,
-            Self::MalformedToken | Self::AccountLocked | Self::CsrfRejected => 40,
-            Self::ClientChanged | Self::FactorReplayed => 55,
-            Self::ReplayedToken | Self::BannedSession => 75,
+            Self::MalformedToken
+            | Self::AccountLocked
+            | Self::CsrfRejected
+            | Self::SourcePaused
+            | Self::NameUnderPressure
+            | Self::AddressShared => 40,
+            Self::ClientChanged | Self::FactorReplayed | Self::DevicePaused => 55,
+            Self::ReplayedToken | Self::BannedSession | Self::CodeStepLocked => 75,
             Self::ForgedToken | Self::PasskeyCloned | Self::CsrfForged => 85,
         }
     }

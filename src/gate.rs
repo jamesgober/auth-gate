@@ -7,6 +7,7 @@ use crypt_io::Zeroizing;
 
 use crate::{
     challenge::{self, Challenge, Purpose},
+    device::{self, DeviceToken, Known},
     error::{AuthError, StoreError},
     id::{Identifier, SessionId, UserId},
     keys::GateKeys,
@@ -18,6 +19,9 @@ use crate::{
     signal::{MemorySignals, Signal, SignalKind, SignalSink},
     standing::{Standing, StandingClass, StandingSnapshot},
     store::{Account, Found, IdentityStore, NewAccount, SessionStore, TotpState},
+    throttle::{
+        CodeAdmission, Limits, MemoryThrottle, PeerTrust, Subject, ThrottlePolicy, ThrottleStore,
+    },
     time::{Clock, SystemClock, UnixTime},
     token::{self, SessionToken, TokenCheck, TokenDigest},
     webauthn::Ceremony,
@@ -67,8 +71,8 @@ pub enum ClientChange {
 }
 
 /// Wrong codes one second-factor prompt accepts before it stops working
-/// (the user signs in with the password again, and every wrong code also
-/// counts toward the account lock).
+/// (the user signs in with the password again; every wrong code also counts
+/// toward [`ThrottlePolicy::codes`]).
 pub const CODE_ATTEMPTS: u8 = 3;
 
 /// Codes [`AuthGate::check_totp`] checks for one account per
@@ -79,33 +83,13 @@ pub const STEP_UP_CHECKS: u8 = 10;
 /// The period [`STEP_UP_CHECKS`] counts in.
 pub const STEP_UP_PERIOD: Duration = Duration::from_secs(15 * 60);
 
-/// Automatic locking after failed sign-ins.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LockoutPolicy {
-    /// Failures in the window that lock the account. Default 10.
-    pub failures: u32,
-    /// The window. Default 15 minutes.
-    pub window: Duration,
-    /// How long the lock lasts. Default 15 minutes.
-    pub lock_for: Duration,
-}
-
-impl Default for LockoutPolicy {
-    fn default() -> Self {
-        Self {
-            failures: 10,
-            window: Duration::from_secs(15 * 60),
-            lock_for: Duration::from_secs(15 * 60),
-        }
-    }
-}
-
 /// What the client presented, and where from.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Presented<'a> {
     token: Option<&'a [u8]>,
     peer: Option<IpAddr>,
     user_agent: Option<&'a [u8]>,
+    device: Option<&'a [u8]>,
 }
 
 impl<'a> Presented<'a> {
@@ -116,6 +100,7 @@ impl<'a> Presented<'a> {
             token: None,
             peer: None,
             user_agent: None,
+            device: None,
         }
     }
 
@@ -126,7 +111,8 @@ impl<'a> Presented<'a> {
         self
     }
 
-    /// The client address.
+    /// The client address. The sign-in limits count by it only when the
+    /// gate was told it is real ([`PeerTrust::Real`]).
     #[must_use]
     pub const fn peer(mut self, peer: IpAddr) -> Self {
         self.peer = Some(peer);
@@ -137,6 +123,15 @@ impl<'a> Presented<'a> {
     #[must_use]
     pub const fn user_agent(mut self, agent: Option<&'a [u8]>) -> Self {
         self.user_agent = agent;
+        self
+    }
+
+    /// The known-browser cookie, if the browser sent one
+    /// ([`AuthGate::device_token`]). A cookie that doesn't check out is
+    /// ignored quietly.
+    #[must_use]
+    pub const fn device(mut self, cookie: Option<&'a [u8]>) -> Self {
+        self.device = cookie;
         self
     }
 
@@ -279,6 +274,8 @@ pub enum SignIn {
 pub struct Verified {
     user: UserId,
     factor_at: Option<UnixTime>,
+    /// Ties a known-browser cookie to the account's current password.
+    password: [u8; 8],
 }
 
 impl Verified {
@@ -303,8 +300,15 @@ pub enum FailureReason {
     UnknownAccount,
     /// Wrong password.
     WrongPassword,
-    /// The account is locked after failed sign-ins.
+    /// Refused unchecked by the sign-in limits (a paused address or pair,
+    /// or the name's ration was empty). The password may have been right.
+    Throttled,
+    /// The account is locked: a [`Standing::Locked`], a lock set before
+    /// 0.6, or the step-up check's count for the period is spent.
     Locked,
+    /// The code step at sign-in is locked after too many wrong codes;
+    /// recovery codes and passkeys still work.
+    CodeStepLocked,
     /// The account is banned.
     Banned,
     /// The account has no password (passkey only).
@@ -330,8 +334,8 @@ pub struct Failure {
 }
 
 /// The one message shown for every failed sign-in, so a response never says
-/// whether an account exists.
-pub const FAILURE_MESSAGE: &str = "Those sign-in details are not right. Please try again.";
+/// whether an account exists, or whether a refused password was right.
+pub const FAILURE_MESSAGE: &str = "That didn't work. If you're sure, wait a minute or use a browser you've signed in with before.";
 
 impl Failure {
     /// Why, for audit.
@@ -370,7 +374,9 @@ pub struct AuthGateBuilder {
     clock: Option<Arc<dyn Clock>>,
     password: PasswordPolicy,
     session: SessionPolicy,
-    lockout: LockoutPolicy,
+    throttle: Option<Arc<dyn ThrottleStore>>,
+    limits: ThrottlePolicy,
+    trust: PeerTrust,
 }
 
 impl AuthGateBuilder {
@@ -412,13 +418,35 @@ impl AuthGateBuilder {
         self
     }
 
-    /// Automatic locking.
-    pub fn lockout_policy(mut self, policy: LockoutPolicy) -> Self {
-        self.lockout = policy;
+    /// The sign-in limits. Default: [`ThrottlePolicy::default`].
+    pub fn throttle_policy(mut self, policy: ThrottlePolicy) -> Self {
+        self.limits = policy;
         self
     }
 
-    /// Build the gate.
+    /// Where the sign-in limits are counted. Default: a new
+    /// [`MemoryThrottle`]. A program on more than one node passes one
+    /// shared store, or each node counts on its own.
+    pub fn throttle_store(mut self, store: Arc<dyn ThrottleStore>) -> Self {
+        self.throttle = Some(store);
+        self
+    }
+
+    /// Whether [`Presented::peer`] is the real client address. Default
+    /// [`PeerTrust::Unknown`]: the limits by address are off, and only the
+    /// name and known browsers count. With `PeerTrust::Unknown` there's only
+    /// one bucket, so one stranger takes every place from an owner on a new
+    /// browser. Say [`PeerTrust::Real`] when the address is the client's
+    /// own: the direct peer with no proxy in front, or the address from a
+    /// header that a proxy you run sets.
+    pub fn peer_trust(mut self, trust: PeerTrust) -> Self {
+        self.trust = trust;
+        self
+    }
+
+    /// Build the gate. Without [`PeerTrust::Real`] it reports
+    /// [`SignalKind::AddressesNotTrusted`] once, so the program sees at
+    /// start that it runs without the limits by address.
     ///
     /// # Errors
     ///
@@ -426,7 +454,7 @@ impl AuthGateBuilder {
     /// password hasher.
     pub fn build(self) -> Result<AuthGate, AuthError> {
         let hasher = Hasher::new(self.password, *self.keys.pepper)?;
-        Ok(AuthGate {
+        let gate = AuthGate {
             hasher,
             keys: self.keys,
             identities: self
@@ -440,8 +468,25 @@ impl AuthGateBuilder {
                 .unwrap_or_else(|| Arc::new(MemorySignals::default())),
             clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
             session: self.session,
-            lockout: self.lockout,
-        })
+            limits: Limits::new(
+                self.throttle
+                    .unwrap_or_else(|| Arc::new(MemoryThrottle::new())),
+                self.limits,
+                self.trust,
+            ),
+        };
+        if gate.limits.trust == PeerTrust::Unknown {
+            let now = gate.clock.now();
+            gate.report(
+                SignalKind::AddressesNotTrusted,
+                100,
+                &Presented::new(),
+                None,
+                None,
+                now,
+            );
+        }
+        Ok(gate)
     }
 }
 
@@ -484,14 +529,15 @@ pub struct AuthGate {
     signals: Arc<dyn SignalSink>,
     clock: Arc<dyn Clock>,
     session: SessionPolicy,
-    lockout: LockoutPolicy,
+    limits: Limits,
 }
 
 impl fmt::Debug for AuthGate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthGate")
             .field("session", &self.session)
-            .field("lockout", &self.lockout)
+            .field("limits", &self.limits.policy)
+            .field("peer_trust", &self.limits.trust)
             .finish_non_exhaustive()
     }
 }
@@ -507,7 +553,9 @@ impl AuthGate {
             clock: None,
             password: PasswordPolicy::new(),
             session: SessionPolicy::default(),
-            lockout: LockoutPolicy::default(),
+            throttle: None,
+            limits: ThrottlePolicy::default(),
+            trust: PeerTrust::default(),
         }
     }
 
@@ -539,6 +587,75 @@ impl AuthGate {
     #[must_use]
     pub fn session_policy(&self) -> &SessionPolicy {
         &self.session
+    }
+
+    /// The sign-in limits.
+    #[must_use]
+    pub fn throttle_policy(&self) -> &ThrottlePolicy {
+        &self.limits.policy
+    }
+
+    /// Whether the gate counts by client address: [`PeerTrust::Real`], or
+    /// [`PeerTrust::Unknown`] with the limits by address off.
+    #[must_use]
+    pub fn peer_trust(&self) -> PeerTrust {
+        self.limits.trust
+    }
+
+    /// The known-browser cookie for a sign-in that just passed: give it to
+    /// the browser with the session cookie (see [`DeviceToken`]). Its next
+    /// sign-ins to this account get their own allowance, until the password
+    /// changes or [`DEVICE_TTL`](crate::DEVICE_TTL) passes.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::Random`].
+    pub fn device_token(&self, verified: &Verified) -> Result<DeviceToken, AuthError> {
+        device::issue(
+            &self.keys,
+            verified.user,
+            verified.password,
+            self.clock.now(),
+        )
+    }
+
+    /// The presented known-browser cookie, when it checks out for `account`.
+    fn known(&self, account: &Account, p: &Presented<'_>, now: UnixTime) -> Option<Known> {
+        let text = p.device?;
+        let tag = device::password_tag(&self.keys, account.password.as_ref());
+        device::open(&self.keys, text, account.user, tag, now)
+    }
+
+    /// A complete sign-in, every factor passed: the address is remembered
+    /// for the account (with [`PeerTrust::Real`]), and the proof made.
+    fn complete(
+        &self,
+        account: &Account,
+        factor_at: Option<UnixTime>,
+        p: &Presented<'_>,
+        now: UnixTime,
+    ) -> Verified {
+        let password = device::password_tag(&self.keys, account.password.as_ref());
+        self.limits
+            .remember(&self.keys, account.user, password, p.peer, now);
+        Verified {
+            user: account.user,
+            factor_at,
+            password,
+        }
+    }
+
+    /// Forget the addresses `user` signed in from. They are personal data
+    /// (kept as keyed digests of an IPv4 /24 or IPv6 /48, at most
+    /// [`ThrottlePolicy::known_addresses`], for
+    /// [`ThrottlePolicy::remember_address`]): call this when the account is
+    /// deleted. A password change forgets them by itself.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::Store`].
+    pub fn forget_known_addresses(&self, user: UserId) -> Result<(), AuthError> {
+        Ok(self.limits.forget(&self.keys, user)?)
     }
 
     fn report(
@@ -702,9 +819,9 @@ impl AuthGate {
     // ------------------------------------------------------------ sign-in
 
     /// Check an identifier and password. Unknown accounts, wrong passwords,
-    /// and locked or banned accounts all fail the same way and cost the same
-    /// Argon2id work; the real reason goes to the signal and to
-    /// [`Failure::reason`].
+    /// blocked accounts and sign-ins the limits refuse all fail the same way
+    /// and cost the same Argon2id work; the real reason goes to the signal
+    /// and to [`Failure::reason`]. The limits are in [`ThrottlePolicy`].
     ///
     /// Argon2id takes tens of milliseconds by design: call it off any
     /// connection-serving thread.
@@ -715,46 +832,65 @@ impl AuthGate {
             let _ = self.hasher.dummy_check();
             return failed(FailureReason::InvalidInput);
         };
-        // One read and, on failure, one write, whether or not the account
-        // exists: the store work does not tell them apart.
+        // One read, whether or not the account exists.
         let account = match self.identities.account_by_identifier(&id) {
-            Ok(Some(a)) => a,
-            Ok(None) => {
-                let _ = self.hasher.dummy_check();
-                self.report(SignalKind::SignInUnknown, 50, p, None, None, now);
-                let window = duration_ms(self.lockout.window);
-                let _ = self.identities.record_unknown_failure(&id, now, window);
-                return failed(FailureReason::UnknownAccount);
-            }
-            Err(_) => return failed(FailureReason::Unavailable),
-        };
-        // Count the attempt before checking it: the store's own atomic
-        // increment is the gate, so requests in flight together cannot all
-        // pass the threshold, and every known account gets one write, as an
-        // unknown identifier does.
-        let attempt = match self.attempt(&account, p, now) {
             Ok(a) => a,
             Err(_) => {
                 let _ = self.hasher.dummy_check();
                 return failed(FailureReason::Unavailable);
             }
         };
+        let user = account.as_ref().map(|a| a.user);
+        let subject = account
+            .as_ref()
+            .map_or(Subject::Unknown(&id), |a| Subject::Account(a.user));
+        let device = account.as_ref().and_then(|a| self.known(a, p, now));
+        let password_tag = account
+            .as_ref()
+            .map(|a| device::password_tag(&self.keys, a.password.as_ref()));
+        let report = |kind, confidence| self.report(kind, confidence, p, user, None, now);
+        // Places are taken before the check, the same way for names with
+        // and without an account.
+        let ticket = match self.limits.admit(
+            &self.keys,
+            subject,
+            password_tag,
+            device,
+            p.peer,
+            now,
+            &report,
+        ) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                let _ = self.hasher.dummy_check();
+                return failed(FailureReason::Throttled);
+            }
+            Err(_) => {
+                let _ = self.hasher.dummy_check();
+                return failed(FailureReason::Unavailable);
+            }
+        };
+        let Some(account) = account else {
+            let _ = self.hasher.dummy_check();
+            self.report(SignalKind::SignInUnknown, 50, p, None, None, now);
+            self.limits.failed(ticket, now);
+            return failed(FailureReason::UnknownAccount);
+        };
         let Some(hash) = account.password.clone() else {
             let _ = self.hasher.dummy_check();
+            self.limits.failed(ticket, now);
             return failed(FailureReason::NoPassword);
         };
         // The hash is checked even for blocked accounts, so timing does not
         // tell a blocked account from a wrong password.
         let ok = self.hasher.check(&hash, password.as_bytes());
-        if blocked(&account, now) || attempt == Attempt::OverLimit {
-            self.report(
-                SignalKind::SignInBlocked,
-                90,
-                p,
-                Some(account.user),
-                None,
-                now,
-            );
+        if blocked(&account, now) {
+            if ok {
+                self.limits.release(ticket);
+            } else {
+                self.limits.failed(ticket, now);
+            }
+            self.report(SignalKind::SignInBlocked, 90, p, user, None, now);
             let reason = if account.standing.ends_sessions(now) {
                 FailureReason::Banned
             } else {
@@ -763,85 +899,23 @@ impl AuthGate {
             return failed(reason);
         }
         if !ok {
-            self.failed_attempt(&account, attempt, p, now, SignalKind::SignInFailed);
+            self.report(SignalKind::SignInFailed, 70, p, user, None, now);
+            self.limits.failed(ticket, now);
             return failed(FailureReason::WrongPassword);
         }
+        self.limits.succeeded(ticket);
         if self.hasher.needs_rehash(&hash) {
             if let Ok(new) = self.hasher.hash(password) {
                 let _ = self.identities.set_password(account.user, new);
             }
         }
-        self.after_first_factor(&account, now)
+        self.after_first_factor(&account, p, now)
     }
 
-    /// Record a sign-in attempt for `account` before it is checked, and say
-    /// whether it is still within the limit. Over the limit, the account is
-    /// locked (if it is not already) and the attempt is refused unchecked.
-    fn attempt(
-        &self,
-        account: &Account,
-        p: &Presented<'_>,
-        now: UnixTime,
-    ) -> Result<Attempt, StoreError> {
-        let window = duration_ms(self.lockout.window);
-        let n = self.identities.record_failure(account.user, now, window)?;
-        if n > self.lockout.failures {
-            self.lock(account, p, now);
-            return Ok(Attempt::OverLimit);
-        }
-        Ok(if n == self.lockout.failures {
-            Attempt::Last
-        } else {
-            Attempt::Within
-        })
-    }
-
-    /// An attempt checked and found wrong: report it, and lock the account
-    /// when it was the last one allowed.
-    fn failed_attempt(
-        &self,
-        account: &Account,
-        attempt: Attempt,
-        p: &Presented<'_>,
-        now: UnixTime,
-        kind: SignalKind,
-    ) {
-        self.report(kind, 70, p, Some(account.user), None, now);
-        if attempt != Attempt::Within {
-            self.lock(account, p, now);
-        }
-    }
-
-    /// Lock the account for the lockout period. The lock is kept apart from
-    /// the standing, so it never replaces one (a ban that lands meanwhile
-    /// stays a ban).
-    fn lock(&self, account: &Account, p: &Presented<'_>, now: UnixTime) {
-        if account.locked_until.is_some_and(|t| now < t) {
-            return;
-        }
-        let until = now + self.lockout.lock_for;
-        if self.identities.lock_until(account.user, until).is_ok() {
-            self.report(
-                SignalKind::AccountLocked,
-                90,
-                p,
-                Some(account.user),
-                None,
-                now,
-            );
-        }
-    }
-
-    fn after_first_factor(&self, account: &Account, now: UnixTime) -> SignIn {
+    fn after_first_factor(&self, account: &Account, p: &Presented<'_>, now: UnixTime) -> SignIn {
         let wants_second = account.totp.as_ref().is_some_and(|t| t.confirmed);
         if !wants_second {
-            // The whole sign-in passed: only now are failures forgotten. With
-            // a second factor still owed, they stay counted.
-            let _ = self.identities.clear_failures(account.user);
-            return SignIn::Verified(Verified {
-                user: account.user,
-                factor_at: None,
-            });
+            return SignIn::Verified(self.complete(account, None, p, now));
         }
         match challenge::issue(
             &self.keys,
@@ -897,13 +971,21 @@ impl AuthGate {
             }
             Err(_) => return failed(FailureReason::Unavailable),
         }
-        // Counted before it is checked, as on the password step.
-        let attempt = match self.attempt(&account, p, now) {
-            Ok(Attempt::OverLimit) => return failed(FailureReason::Locked),
-            Ok(a) => a,
+        // Counted before it is checked: per account, or per known browser,
+        // which has its own count, so a stranger who has the password can't
+        // lock the owner's browser out of this step.
+        let recovery = otp::is_recovery_shape(code);
+        let device = self.known(&account, p, now);
+        let report = |kind, confidence| self.report(kind, confidence, p, Some(user), None, now);
+        let (code_key, place) = match self
+            .limits
+            .admit_code(&self.keys, user, device, recovery, now, &report)
+        {
+            Ok(CodeAdmission::Go(k, place)) => (k, place),
+            Ok(CodeAdmission::Locked) => return failed(FailureReason::CodeStepLocked),
+            Ok(CodeAdmission::Refused) => return failed(FailureReason::Throttled),
             Err(_) => return failed(FailureReason::Unavailable),
         };
-        let recovery = otp::is_recovery_shape(code);
         let step = if recovery {
             None
         } else {
@@ -913,7 +995,7 @@ impl AuthGate {
                 .filter(|t| t.confirmed)
                 .and_then(|t| otp::totp_check(&t.secret, code, now));
             if step.is_none() {
-                self.failed_attempt(&account, attempt, p, now, SignalKind::FactorFailed);
+                self.report(SignalKind::FactorFailed, 70, p, Some(user), None, now);
                 return failed(FailureReason::WrongCode);
             }
             step
@@ -946,14 +1028,11 @@ impl AuthGate {
             },
         };
         if !accepted {
-            self.failed_attempt(&account, attempt, p, now, SignalKind::FactorFailed);
+            self.report(SignalKind::FactorFailed, 70, p, Some(user), None, now);
             return failed(FailureReason::WrongCode);
         }
-        let _ = self.identities.clear_failures(user);
-        SignIn::Verified(Verified {
-            user,
-            factor_at: Some(now),
-        })
+        self.limits.code_right(&code_key, place);
+        SignIn::Verified(self.complete(&account, Some(now), p, now))
     }
 
     /// Start a session for a verified sign-in. Any session the client
@@ -1192,8 +1271,8 @@ impl AuthGate {
     /// per [`STEP_UP_PERIOD`], right or wrong, counted before the code is
     /// checked, so requests sent together can't get past it; then it refuses
     /// until the next period. This count is its own: failed sign-ins don't
-    /// use it up, and a sign-in lock doesn't refuse it (only the standing
-    /// does). A right code also clears the sign-in failure count. A code
+    /// use it up, and the sign-in limits don't refuse it (only the standing
+    /// does). A code
     /// works once (a second request with the same code is refused, even when
     /// both arrive together), and recovery codes are not accepted here.
     /// Every refusal shows the same [`message`](Failure::message);
@@ -1290,7 +1369,6 @@ impl AuthGate {
             }
             Err(_) => return refuse(FailureReason::Unavailable),
         }
-        let _ = self.identities.clear_failures(user);
         Ok(())
     }
 
@@ -1457,11 +1535,7 @@ impl AuthGate {
             // A passkey can't be guessed: only the standing refuses it, not
             // the lock that failed passwords set.
             Ok(Some(a)) if !a.standing.blocks_sign_in(now) => {
-                let _ = self.identities.clear_failures(user);
-                SignIn::Verified(Verified {
-                    user,
-                    factor_at: verified_user.then_some(now),
-                })
+                SignIn::Verified(self.complete(&a, verified_user.then_some(now), p, now))
             }
             Ok(_) => {
                 self.report(SignalKind::SignInBlocked, 90, p, Some(user), None, now);
@@ -1471,25 +1545,16 @@ impl AuthGate {
         }
     }
 
-    /// Drop expired sessions and spent challenges. Call from a timer.
+    /// Drop expired sessions, spent challenges and expired sign-in counts.
+    /// Call from a timer.
     pub fn purge(&self) -> usize {
-        self.sessions.purge(self.clock.now())
+        let now = self.clock.now();
+        self.sessions.purge(now) + self.limits.store.purge(now)
     }
 }
 
-/// Where a counted sign-in attempt stands against the lockout threshold.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Attempt {
-    /// Below the threshold.
-    Within,
-    /// The last attempt allowed: a wrong one locks the account.
-    Last,
-    /// Past the threshold: refused without being checked.
-    OverLimit,
-}
-
 /// Whether `account` may not sign in at `now`: its standing refuses it, or
-/// it is locked after failed sign-ins.
+/// a lock set before 0.6 is still running.
 fn blocked(account: &Account, now: UnixTime) -> bool {
     account.standing.blocks_sign_in(now) || account.locked_until.is_some_and(|t| now < t)
 }

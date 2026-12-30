@@ -71,6 +71,52 @@ match gate.authenticate(&client.token(cookie_value)) {
 }
 ```
 
+## Sign-in limits
+
+Guessing stays expensive, and nobody can shut a person out of their own account by typing wrong passwords for it. There is no automatic account lock.
+
+- **One address and one name:** 5 failures in 15 minutes pause that pair for 15 minutes, doubling up to a day while it goes on. IPv6 counts by /64, and by /48 with 20.
+- **One address across every name:** 50 failures in 15 minutes pause the address (200 for an IPv6 /48). A right password from it gives back its own place, never the others'.
+- **The name alone:** after 20 failures in 15 minutes its checks are rationed, never locked. Addresses that haven't failed on the name get one check every 30 seconds; those that have share one every 2 minutes. An address the account signed in from before has an allowance of its own of 5 failures, then waits with the others (see Known addresses).
+- **A known browser** (one that signed in to the account before) skips all of that, with an allowance of its own of 5 failures. It shows this with a signed cookie from `device_token`. Past the allowance it signs in the normal way.
+- **Codes at sign-in:** 10 wrong codes in an hour lock the code step for an hour, doubling up to a day, per account. A known browser has its own count. Recovery codes and passkeys still work. Whoever got there knew the password, so `SignalKind::CodeStepLocked` should tell the owner to change it.
+- Every refusal shows the same message, right password or not: "That didn't work. If you're sure, wait a minute or use a browser you've signed in with before."
+
+```rust
+use auth_gate::{AuthGate, PeerTrust, Presented, SignIn};
+
+let gate = AuthGate::builder(keys)
+    .peer_trust(PeerTrust::Real)          // only if peer_ip is the client's own address
+    .throttle_store(shared_store)         // more than one node: one shared store
+    .build()?;
+
+let client = Presented::new().peer(peer_ip).device(known_browser_cookie);
+if let SignIn::Verified(proof) = gate.sign_in(name, password, &client) {
+    let cookie = gate.device_token(&proof)?; // keep it for a year (DEVICE_TTL)
+    let issued = gate.issue(proof, Payload::EMPTY, &client)?;
+}
+```
+
+**Say whether the address is real.** The default is `PeerTrust::Unknown`: the limits by address are off, because behind a proxy everybody has the proxy's address. With `PeerTrust::Unknown` there's only one bucket, so one stranger takes every place from an owner on a new browser. A browser that signed in before and a passkey still get in, and no address is remembered. The gate reports `SignalKind::AddressesNotTrusted` once when it is built, and `peer_trust()` says how it runs. With `PeerTrust::Real` and nearly every request from one address, it reports `SignalKind::AddressShared`: check the proxy settings.
+
+One name under guessing from many addresses at once, with the defaults and the attacker as fast as the limits allow (from `tests/limits_table.rs`, on a simulated clock):
+
+| Fresh addresses | Checked guesses a day | Longest wait for the owner on a new browser, at a new place |
+|---|---|---|
+| 1 | 35 | no wait |
+| 10 | 740 | 3 minutes |
+| 100 | 829 | 48 minutes |
+| 1,000 | 1,729 | 8.3 hours |
+| 10,000 | 3,620 (the most a name gets) | held out while it lasts |
+
+The wait is the worst the test found, whether the attacker spends the addresses at the pace of the ration or sends from all of them in one minute and keeps the fresh ones pressing. Each fresh address holds a new browser at a new place out for about 30 seconds, and `clean_every` sets both that and most of the daily cap. At an address the account signed in from before, on a browser that signed in before, or with a passkey, the owner gets straight in.
+
+### Known addresses
+
+After a complete sign-in, every factor passed, the gate remembers the address for the account: its IPv4 /24 or IPv6 /48, so the same home or office still counts when the last part changes. It keeps the last 5, each for 90 days, and forgets them all at a password change. Under pressure a remembered address skips the ration for 5 failures in 15 minutes, then waits with the others, because a mobile network or an office puts strangers behind the same address. Nothing is remembered with `PeerTrust::Unknown`.
+
+They are personal data. The store keeps only keyed digests, never the address. Call `forget_known_addresses(user)` when you delete an account.
+
 ## What it stops
 
 | Threat | Defence |
@@ -79,8 +125,10 @@ match gate.authenticate(&client.token(cookie_value)) {
 | a stolen session table | only keyed digests are stored |
 | a replayed stolen cookie | ended sessions leave tombstones: a stale tab and a replay from another client are told apart |
 | session fixation | every sign-in issues a new token and ends the one presented |
-| account enumeration | one message, the same Argon2id work, and the same store work (one read, one write) for every failure |
-| password and code guessing | password failures and wrong second-factor codes counted together per account, never reset until the whole sign-in passes; at most 3 codes per prompt; a timed lock kept beside the standing (it never replaces a ban or a suspension) that leaves signed-in sessions alone |
+| account enumeration | one message, the same Argon2id work, and the same store work for every failure, names with and without an account alike |
+| password guessing | limits by address and name, by address, and a ration for the name that never locks (see Sign-in limits); signed-in sessions are never touched |
+| shutting a person out | no automatic lock: addresses that haven't failed go first, addresses the account signed in from have an allowance of their own, known browsers have their own allowance, and passkeys are never limited |
+| code guessing | at most 3 codes per prompt; 10 wrong codes an hour lock the code step, doubling, while recovery codes and passkeys still work |
 | replayed codes and challenges | each TOTP step, recovery code, and challenge works once, across nodes sharing a store |
 | cloned passkeys | the signature counter must increase |
 | bans and suspensions | a ban ends every session at once; a standing re-read every few minutes and when a timed standing lifts |

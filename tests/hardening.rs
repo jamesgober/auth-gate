@@ -76,34 +76,73 @@ fn confirmed_totp(w: &World, who: &str, standing: Standing) -> (UserId, TotpSecr
     (user, secret)
 }
 
-fn locked(w: &World, user: UserId) -> bool {
-    let a = w.gate.identities().account(user).unwrap().unwrap();
-    a.locked_until.is_some_and(|t| w.gate.now() < t)
-}
-
-/// password plus wrong codes, repeated, ends in a lock; the password
-/// step no longer resets the counter.
+/// password plus wrong codes, repeated, locks the code step (not the
+/// account); recovery codes and the owner's known browser still get in.
 #[test]
-fn test_second_factor_guessing_locks_the_account() {
+fn test_second_factor_guessing_locks_the_code_step() {
     let w = world();
     let (user, secret) = confirmed_totp(&w, "a@x.io", Standing::Active);
-    let mut guesses = 0;
-    'rounds: for _ in 0..20 {
+    let recovery = w.gate.new_recovery_codes(user).unwrap();
+    // The owner signed in before on this browser.
+    let SignIn::NeedsSecondFactor(ch) = w.gate.sign_in("a@x.io", PW, &client()) else {
+        panic!()
+    };
+    let code = totp_now(&secret, w.gate.now()).unwrap();
+    let SignIn::Verified(v) = w.gate.second_factor(&ch.to_text(), &code, &client()) else {
+        panic!()
+    };
+    let cookie = w.gate.device_token(&v).unwrap();
+    w.clock.advance(Duration::from_secs(30));
+    // Somebody with the password guesses codes.
+    let limit = w.gate.throttle_policy().codes.failures as usize;
+    let mut checked = 0;
+    for _ in 0..10 {
         let SignIn::NeedsSecondFactor(ch) = w.gate.sign_in("a@x.io", PW, &client()) else {
-            break 'rounds;
+            panic!("the password step is never locked by codes")
         };
         for code in wrong_codes(&secret, w.gate.now(), usize::from(CODE_ATTEMPTS)) {
-            let _ = w.gate.second_factor(&ch.to_text(), &code, &client());
-            guesses += 1;
+            if let SignIn::Failed(f) = w.gate.second_factor(&ch.to_text(), &code, &client()) {
+                checked += usize::from(f.reason() == FailureReason::WrongCode);
+            }
         }
     }
-    assert!(locked(&w, user), "locked after {guesses} wrong codes");
-    assert!(guesses <= 12, "locked within the threshold, took {guesses}");
-    assert!(w.signals.kinds().contains(&SignalKind::AccountLocked));
-    // Locked: even the right password and the right code are refused.
+    assert_eq!(checked, limit, "codes checked before the step locked");
+    assert!(w.signals.kinds().contains(&SignalKind::CodeStepLocked));
+    // Locked: even the right code is refused on this browser.
+    let SignIn::NeedsSecondFactor(ch) = w.gate.sign_in("a@x.io", PW, &client()) else {
+        panic!()
+    };
+    let right = totp_now(&secret, w.gate.now()).unwrap();
+    let SignIn::Failed(f) = w.gate.second_factor(&ch.to_text(), &right, &client()) else {
+        panic!("the code step must be locked")
+    };
+    assert_eq!(f.reason(), FailureReason::CodeStepLocked);
+    // A recovery code still works.
+    let SignIn::NeedsSecondFactor(ch) = w.gate.sign_in("a@x.io", PW, &client()) else {
+        panic!()
+    };
     assert!(matches!(
-        w.gate.sign_in("a@x.io", PW, &client()),
-        SignIn::Failed(_)
+        w.gate.second_factor(&ch.to_text(), &recovery[0], &client()),
+        SignIn::Verified(_)
+    ));
+    // The owner's known browser has its own count for codes.
+    let known = client().device(Some(cookie.as_str().as_bytes()));
+    let SignIn::NeedsSecondFactor(ch) = w.gate.sign_in("a@x.io", PW, &known) else {
+        panic!()
+    };
+    assert!(matches!(
+        w.gate.second_factor(&ch.to_text(), &right, &known),
+        SignIn::Verified(_)
+    ));
+    // The lock passes by itself.
+    w.clock.advance(Duration::from_secs(3600 + 30));
+    let SignIn::NeedsSecondFactor(ch) = w.gate.sign_in("a@x.io", PW, &client()) else {
+        panic!()
+    };
+    let right = totp_now(&secret, w.gate.now()).unwrap();
+    assert!(matches!(
+        w.gate.second_factor(&ch.to_text(), &right, &client()),
+        SignIn::Verified(_)
     ));
 }
 
@@ -149,40 +188,6 @@ fn test_second_factor_success_within_cap() {
         w.gate.second_factor(&text, &right, &client()),
         SignIn::Verified(_)
     ));
-}
-
-/// suspended and pending accounts are locked like any other.
-#[test]
-fn test_lockout_applies_to_every_standing() {
-    let w = world();
-    let far = UnixTime::from_secs(1_800_000_000);
-    let suspended = Standing::Suspended {
-        until: far,
-        decision: Decision::new("abuse", Actor::System, w.gate.now()),
-    };
-    let s = w
-        .gate
-        .create_account("s@x.io", PW, suspended.clone(), &[])
-        .unwrap();
-    let p = w
-        .gate
-        .create_account("p@x.io", PW, Standing::PendingVerification, &[])
-        .unwrap();
-    for (who, user) in [("s@x.io", s), ("p@x.io", p)] {
-        for _ in 0..10 {
-            let _ = w.gate.sign_in(who, "wrong guess", &client());
-        }
-        assert!(locked(&w, user), "{who}");
-        assert!(
-            matches!(w.gate.sign_in(who, PW, &client()), SignIn::Failed(_)),
-            "{who}"
-        );
-    }
-    assert_eq!(w.gate.identities().standing(s).unwrap(), Some(suspended));
-    assert_eq!(
-        w.gate.identities().standing(p).unwrap(),
-        Some(Standing::PendingVerification)
-    );
 }
 
 /// An identity store that counts calls and can land a ban mid-sign-in.
@@ -311,33 +316,8 @@ impl IdentityStore for Hooked {
     }
 }
 
-/// a ban that lands during a sign-in stays a ban; the lock never
-/// overwrites it.
-#[test]
-fn test_lockout_keeps_a_concurrent_ban() {
-    let ids = Arc::new(Hooked::new());
-    let w = world_with_ids(ids.clone());
-    let user = w
-        .gate
-        .create_account("a@x.io", PW, Standing::Active, &[])
-        .unwrap();
-    ids.ban_on_failure.store(10, Ordering::SeqCst);
-    for _ in 0..10 {
-        let _ = w.gate.sign_in("a@x.io", "attacker guess", &client());
-    }
-    assert!(matches!(
-        w.gate.identities().standing(user).unwrap(),
-        Some(Standing::BannedPermanent { .. })
-    ));
-    w.clock.advance(Duration::from_secs(16 * 60));
-    assert!(matches!(
-        w.gate.sign_in("a@x.io", PW, &client()),
-        SignIn::Failed(_)
-    ));
-}
-
 /// an unknown identifier and a known one with a wrong password cost
-/// the store the same work: one read, one write.
+/// the identity store the same work: one read, and no write.
 #[test]
 fn test_unknown_and_known_accounts_do_equal_store_work() {
     let ids = Arc::new(Hooked::new());
@@ -350,7 +330,7 @@ fn test_unknown_and_known_accounts_do_equal_store_work() {
     let unknown = ids.counts();
     let _ = w.gate.sign_in("a@x.io", "wrong guess", &client());
     let known = ids.counts();
-    assert_eq!(unknown, (1, 1));
+    assert_eq!(unknown, (1, 0));
     assert_eq!(known, unknown);
 }
 
@@ -484,12 +464,12 @@ fn test_default_ends_session_when_client_wholly_changes() {
 }
 
 /// Codes fired together from several prompts are counted before they are
-/// checked, so no more are checked than the lockout allows.
+/// checked, so no more are checked than the code limit allows.
 #[test]
 fn test_concurrent_codes_never_pass_the_threshold() {
     let w = world();
-    let (user, secret) = confirmed_totp(&w, "a@x.io", Standing::Active);
-    let prompts: Vec<String> = (0..3)
+    let (_, secret) = confirmed_totp(&w, "a@x.io", Standing::Active);
+    let prompts: Vec<String> = (0..4)
         .map(|_| {
             let SignIn::NeedsSecondFactor(ch) = w.gate.sign_in("a@x.io", PW, &client()) else {
                 panic!()
@@ -498,7 +478,7 @@ fn test_concurrent_codes_never_pass_the_threshold() {
         })
         .collect();
     let codes = wrong_codes(&secret, w.gate.now(), 3);
-    let barrier = std::sync::Barrier::new(9);
+    let barrier = std::sync::Barrier::new(12);
     let checked = AtomicU32::new(0);
     std::thread::scope(|s| {
         for prompt in &prompts {
@@ -515,31 +495,40 @@ fn test_concurrent_codes_never_pass_the_threshold() {
             }
         }
     });
-    // Three password steps already counted; ten attempts allowed in all.
-    let checked = checked.load(Ordering::SeqCst);
-    assert!(checked <= 7, "{checked} codes checked past the threshold");
-    assert!(locked(&w, user));
+    let limit = w.gate.throttle_policy().codes.failures;
+    assert_eq!(checked.load(Ordering::SeqCst), limit);
+    let SignIn::NeedsSecondFactor(ch) = w.gate.sign_in("a@x.io", PW, &client()) else {
+        panic!()
+    };
+    let right = totp_now(&secret, w.gate.now()).unwrap();
+    let SignIn::Failed(f) = w.gate.second_factor(&ch.to_text(), &right, &client()) else {
+        panic!()
+    };
+    assert_eq!(f.reason(), FailureReason::CodeStepLocked);
 }
 
-/// A locked known account and an unknown identifier cost the store the
-/// same work: one read and one write.
+/// A known account whose sign-ins are refused unchecked and an unknown
+/// identifier cost the identity store the same work: one read.
 #[test]
-fn test_locked_and_unknown_accounts_do_equal_store_work() {
+fn test_throttled_and_unknown_accounts_do_equal_store_work() {
     let ids = Arc::new(Hooked::new());
     let w = world_with_ids(ids.clone());
     w.gate
         .create_account("a@x.io", PW, Standing::Active, &[])
         .unwrap();
-    for _ in 0..10 {
+    for _ in 0..30 {
         let _ = w.gate.sign_in("a@x.io", "wrong guess", &client());
     }
     ids.counts();
-    let _ = w.gate.sign_in("a@x.io", "wrong guess", &client());
-    let locked_known = ids.counts();
+    let SignIn::Failed(f) = w.gate.sign_in("a@x.io", "wrong guess", &client()) else {
+        panic!()
+    };
+    assert_eq!(f.reason(), FailureReason::Throttled);
+    let throttled = ids.counts();
     let _ = w.gate.sign_in("nobody@x.io", "wrong guess", &client());
     let unknown = ids.counts();
-    assert_eq!(locked_known, (1, 1));
-    assert_eq!(unknown, (1, 1));
+    assert_eq!(throttled, (1, 0));
+    assert_eq!(unknown, (1, 0));
 }
 
 /// A full single-use map forgets expired values instead of refusing new

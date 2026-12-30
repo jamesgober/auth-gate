@@ -6,7 +6,7 @@ Everything is re-exported at the crate root; `webauthn` holds the WebAuthn parse
 
 | Item | Purpose |
 |---|---|
-| `AuthGate::builder(GateKeys) -> AuthGateBuilder` | `identities`, `sessions`, `signals`, `clock`, `password_policy`, `session_policy`, `lockout_policy`, `build` |
+| `AuthGate::builder(GateKeys) -> AuthGateBuilder` | `identities`, `sessions`, `signals`, `clock`, `password_policy`, `session_policy`, `throttle_policy`, `throttle_store`, `peer_trust`, `build` (reports `AddressesNotTrusted` without `PeerTrust::Real`) |
 | `authenticate(&Presented) -> Authentication` | every request: `Guest(Guest)`, `Member(Member)`, `Refused(Refusal)` |
 | `sign_in(identifier, password, &Presented) -> SignIn` | `Verified`, `NeedsSecondFactor(Challenge)`, `Failed(Failure)` |
 | `second_factor(challenge_text, code, &Presented) -> SignIn` | a TOTP or recovery code |
@@ -17,15 +17,30 @@ Everything is re-exported at the crate root; `webauthn` holds the WebAuthn parse
 | `enroll_totp`, `confirm_totp`, `remove_totp`, `new_recovery_codes` | second factors |
 | `check_totp(user, code, &Presented) -> Result<(), Failure>` | a fresh code from a signed-in account (before a dangerous action), on its own count (`STEP_UP_CHECKS` per `STEP_UP_PERIOD`) |
 | `passkey_registration`, `register_passkey`, `passkey_challenge` | passkeys |
-| `purge` | drop expired sessions and spent challenges (timer) |
+| `device_token(&Verified) -> Result<DeviceToken>` | the known-browser cookie for a sign-in that passed (`Presented::device` brings it back) |
+| `peer_trust`, `throttle_policy` | how the sign-in limits run |
+| `forget_known_addresses(UserId) -> Result<()>` | forget the addresses an account signed in from (personal data, kept as keyed digests); call it when deleting the account |
+| `purge` | drop expired sessions, spent challenges and expired sign-in counts (timer) |
+
+## Sign-in limits
+
+| Item | Purpose |
+|---|---|
+| `PeerTrust` | `Unknown` (default: no limits by address) or `Real` |
+| `ThrottlePolicy` | `address`, `address_wide`, `pair`, `pair_wide`, `pause`, `pressure`, `clean_every`, `dirty_every`, `remember_failure`, `remember_address`, `known_addresses`, `known_address`, `device`, `codes`, `codes_pause`, `recovery` |
+| `Limit`, `Backoff` | failures in a window; a doubling pause |
+| `ThrottleStore` | `take`, `give_back`, `draw`, `refund`, `pause`, `paused_until`, `remember`, `remembers`, `mark`, `marked`, `clear`, `purge`, each atomic per key |
+| `ThrottleKey`, `ThrottleKind`, `Pool`, `Place` | what a store counts: keyed digests in four bounded pools |
+| `MemoryThrottle` | the in-memory store (`new`, `with_caps`, `len`); `THROTTLE_ENTRY_BYTES` |
+| `DeviceToken`, `DEVICE_TTL` | the known-browser cookie |
 
 ## Stores
 
-`IdentityStore` (`lookup`, `account_by_identifier` (one read; adapters must not do two), `account`, `standing`, `create`, `set_standing`, `set_password`, `set_roles`, `record_failure`, `record_unknown_failure`, `lock_until`, `clear_failures`, `set_totp`, `advance_totp`, `set_recovery_codes`, `use_recovery_code`, `add_passkey`, `passkey`, `passkeys`, `advance_sign_count`, `remove_passkey`) and `SessionStore` (`find`, `insert`, `update`, `end`, `end_all`, `sessions_of`, `use_once`, `purge`); `MemoryIdentities` and `MemorySessions` implement them.
+`IdentityStore` (`lookup`, `account_by_identifier` (one read; adapters must not do two), `account`, `standing`, `create`, `set_standing`, `set_password`, `set_roles`, `record_failure`, `record_unknown_failure`, `lock_until`, `clear_failures` (no longer called since 0.6; going in 0.7), `set_totp`, `advance_totp`, `set_recovery_codes`, `use_recovery_code`, `add_passkey`, `passkey`, `passkeys`, `advance_sign_count`, `remove_passkey`) and `SessionStore` (`find`, `insert`, `update`, `end`, `end_all`, `sessions_of`, `use_once`, `purge`); `MemoryIdentities` and `MemorySessions` implement them.
 
 ## Types
 
-`GateKeys` (`derive`, `with_token_keys`, `csrf_key`, `factor_key`), `TokenKeys`, `KeyRole`, `SessionToken`, `TokenDigest`, `TokenCheck`, `check_token`, `Presented`, `Member`, `Guest`, `Refusal`, `Verified`, `Failure`, `FailureReason`, `Issued`, `Payload` (at most 192 bytes), `SessionRecord`, `Bindings`, `Tombstone`, `EndReason`, `SessionInfo`, `Found`, `Account`, `NewAccount`, `TotpState`, `Standing`, `StandingClass`, `StandingSnapshot`, `Decision`, `Reason`, `Actor`, `UserId`, `SessionId`, `Identifier`, `PasswordHash`, `PasswordPolicy`, `SessionPolicy`, `ClientChange`, `LockoutPolicy`, `TotpSecret`, `hotp_check`, `totp_now`, `RecoveryDigest`, `Passkey`, `PasskeyError`, `RelyingParty`, `Challenge`, `Signal`, `SignalKind`, `SignalSink`, `MemorySignals`, `NoSignals`, `Fanout`, `Category`, `UnixTime`, `Clock`, `SystemClock`, `ManualClock`, `AuthError`, `StoreError`.
+`GateKeys` (`derive`, `with_token_keys`, `csrf_key`, `factor_key`), `TokenKeys`, `KeyRole`, `SessionToken`, `TokenDigest`, `TokenCheck`, `check_token`, `Presented`, `Member`, `Guest`, `Refusal`, `Verified`, `Failure`, `FailureReason`, `Issued`, `Payload` (at most 192 bytes), `SessionRecord`, `Bindings`, `Tombstone`, `EndReason`, `SessionInfo`, `Found`, `Account`, `NewAccount`, `TotpState`, `Standing`, `StandingClass`, `StandingSnapshot`, `Decision`, `Reason`, `Actor`, `UserId`, `SessionId`, `Identifier`, `PasswordHash`, `PasswordPolicy`, `SessionPolicy`, `ClientChange`, `TotpSecret`, `hotp_check`, `totp_now`, `RecoveryDigest`, `Passkey`, `PasskeyError`, `RelyingParty`, `Challenge`, `Signal`, `SignalKind`, `SignalSink`, `MemorySignals`, `NoSignals`, `Fanout`, `Category`, `UnixTime`, `Clock`, `SystemClock`, `ManualClock`, `AuthError`, `StoreError`.
 
 ## Token format
 
