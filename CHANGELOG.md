@@ -13,6 +13,21 @@
 
 ---
 
+## [0.5.3] - 2026-12-30
+
+### Added
+
+- `AuthGate::check_totp(user, code, &Presented)`: asks a signed-in account
+  for a fresh authenticator code, for example before a dangerous action.
+  Wrong codes count exactly as they do at sign-in (the same limit, window
+  and lock, on the same counter), a code works once even when two requests
+  bring it at the same moment, recovery codes are not accepted, and every
+  refusal shows the same message. `confirm_totp` stays the enrolment step.
+
+See [`docs/release/v0.5.3.md`](./docs/release/v0.5.3.md).
+
+---
+
 ## [0.5.2] - 2026-12-06
 
 ### Added
