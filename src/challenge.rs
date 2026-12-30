@@ -4,8 +4,11 @@
 //!
 //! ```text
 //! purpose (1) | expires, Unix ms (8) | user (16) | nonce (16) | tag (16)
-//! tag = keyed BLAKE3(challenge key, the first 41 bytes)[..16]
+//! tag = keyed BLAKE3(challenge key, the first 41 bytes | context)[..16]
 //! ```
+//!
+//! The context is empty except for an action proof, where it is a digest of
+//! the session and the action: the challenge opens only for those.
 
 use core::fmt;
 
@@ -21,6 +24,7 @@ pub(crate) enum Purpose {
     SecondFactor = 1,
     PasskeyRegister = 2,
     PasskeySignIn = 3,
+    ActionProof = 4,
 }
 
 /// A challenge to carry through a page: the pending second factor after a
@@ -57,8 +61,11 @@ impl fmt::Debug for Challenge {
     }
 }
 
-fn tag(keys: &GateKeys, head: &[u8]) -> [u8; 16] {
-    let full = mac::blake3_keyed(&keys.challenge, head);
+fn tag(keys: &GateKeys, head: &[u8], context: &[u8]) -> [u8; 16] {
+    let mut h = mac::Blake3Mac::new(&keys.challenge);
+    h.update(head);
+    h.update(context);
+    let full = h.finalize();
     let mut t = [0u8; 16];
     t.copy_from_slice(&full[..16]);
     t
@@ -70,12 +77,22 @@ pub(crate) fn issue(
     user: Option<UserId>,
     expires: UnixTime,
 ) -> Result<Challenge, AuthError> {
+    issue_in(keys, purpose, user, expires, &[])
+}
+
+pub(crate) fn issue_in(
+    keys: &GateKeys,
+    purpose: Purpose,
+    user: Option<UserId>,
+    expires: UnixTime,
+    context: &[u8],
+) -> Result<Challenge, AuthError> {
     let mut raw = [0u8; RAW_LEN];
     raw[0] = purpose as u8;
     raw[1..9].copy_from_slice(&expires.as_millis().to_be_bytes());
     raw[9..25].copy_from_slice(&user.map_or([0; 16], UserId::to_bytes));
     rand::fill(&mut raw[25..41])?;
-    let t = tag(keys, &raw[..41]);
+    let t = tag(keys, &raw[..41], context);
     raw[41..].copy_from_slice(&t);
     Ok(Challenge(raw))
 }
@@ -90,10 +107,21 @@ pub(crate) struct Opened {
 /// Check signature, purpose, and expiry. Single use is the caller's next
 /// step (`use_once` with `once_key`).
 pub(crate) fn open(keys: &GateKeys, raw: &[u8], purpose: Purpose, now: UnixTime) -> Option<Opened> {
+    open_in(keys, raw, purpose, now, &[])
+}
+
+/// As [`open`], for a challenge issued with `context`.
+pub(crate) fn open_in(
+    keys: &GateKeys,
+    raw: &[u8],
+    purpose: Purpose,
+    now: UnixTime,
+    context: &[u8],
+) -> Option<Opened> {
     if raw.len() != RAW_LEN || raw[0] != purpose as u8 {
         return None;
     }
-    if !crypt_io::Tag::new(tag(keys, &raw[..41])).ct_eq(&raw[41..]) {
+    if !crypt_io::Tag::new(tag(keys, &raw[..41], context)).ct_eq(&raw[41..]) {
         return None;
     }
     let mut e = [0u8; 8];
@@ -125,6 +153,26 @@ pub(crate) fn attempt_key(keys: &GateKeys, once_key: &[u8; 32], i: u8) -> [u8; 3
 pub(crate) fn step_up_key(keys: &GateKeys, user: UserId, period: u64, i: u8) -> [u8; 32] {
     let mut h = mac::Blake3Mac::new(&keys.challenge);
     h.update(b"step-up");
+    h.update(&user.as_u128().to_be_bytes());
+    h.update(&period.to_be_bytes());
+    h.update(&[i]);
+    h.finalize()
+}
+
+/// The context an action proof is bound to: the session and the action.
+pub(crate) fn action_context(keys: &GateKeys, session: &[u8; 16], action: &[u8]) -> [u8; 32] {
+    let mut h = mac::Blake3Mac::new(&keys.challenge);
+    h.update(b"action");
+    h.update(session);
+    h.update(&(action.len() as u64).to_be_bytes());
+    h.update(action);
+    h.finalize()
+}
+
+/// The single-use key for action-proof check `i` of `user` in `period`.
+pub(crate) fn action_key(keys: &GateKeys, user: UserId, period: u64, i: u8) -> [u8; 32] {
+    let mut h = mac::Blake3Mac::new(&keys.challenge);
+    h.update(b"action-proof");
     h.update(&user.as_u128().to_be_bytes());
     h.update(&period.to_be_bytes());
     h.update(&[i]);

@@ -75,6 +75,32 @@ impl fmt::Debug for Passkey {
     }
 }
 
+/// The signature kinds a passkey may use, as COSE algorithm ids in the
+/// order to prefer them: EdDSA, ES256, RS256. Put them in
+/// `pubKeyCredParams` at registration (`{ type: "public-key", alg }` each),
+/// so the browser offers only an authenticator whose key the gate accepts.
+/// RS256 is there for Windows Hello, which makes RS256 keys on many
+/// machines.
+pub const PASSKEY_ALGORITHMS: &[i64] = &[
+    crypt_io::sign::COSE_ALG_EDDSA,
+    crypt_io::sign::COSE_ALG_ES256,
+    crypt_io::sign::COSE_ALG_RS256,
+];
+
+/// A passkey assertion from `navigator.credentials.get`, each part
+/// base64url-decoded by the caller.
+#[derive(Clone, Copy, Debug)]
+pub struct Assertion<'a> {
+    /// `rawId`.
+    pub credential: &'a [u8],
+    /// `response.clientDataJSON`.
+    pub client_data_json: &'a [u8],
+    /// `response.authenticatorData`.
+    pub authenticator_data: &'a [u8],
+    /// `response.signature`.
+    pub signature: &'a [u8],
+}
+
 /// Why a passkey ceremony was refused (for audit; the client gets a generic
 /// failure).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

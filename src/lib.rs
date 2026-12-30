@@ -115,9 +115,10 @@ pub use crate::{
     device::{DEVICE_TTL, DeviceToken},
     error::{AuthError, StoreError},
     gate::{
-        AuthGate, AuthGateBuilder, Authentication, CHALLENGE_TTL, CODE_ATTEMPTS, ClientChange,
-        FAILURE_MESSAGE, Failure, FailureReason, Guest, Issued, Member, Presented, Refusal,
-        STEP_UP_CHECKS, STEP_UP_PERIOD, SessionPolicy, SignIn, Verified,
+        ACTION_PROOF_CHECKS, ACTION_PROOF_TTL, AuthGate, AuthGateBuilder, Authentication,
+        CHALLENGE_TTL, CODE_ATTEMPTS, ClientChange, FAILURE_MESSAGE, Failure, FailureReason, Guest,
+        Issued, Member, Presented, Refusal, STEP_UP_CHECKS, STEP_UP_PERIOD, SessionPolicy, SignIn,
+        Verified,
     },
     id::{Identifier, MAX_IDENTIFIER_LEN, SessionId, UserId},
     keys::{GateKeys, KeyRole, MIN_MASTER_LEN, TokenKeys},
@@ -126,7 +127,7 @@ pub use crate::{
         RECOVERY_CODES, RecoveryDigest, TOTP_DIGITS, TOTP_SECRET_LEN, TOTP_WINDOW, TotpSecret,
         hotp_check, totp_now,
     },
-    passkey::{Passkey, PasskeyError, RelyingParty},
+    passkey::{Assertion, PASSKEY_ALGORITHMS, Passkey, PasskeyError, RelyingParty},
     password::{MAX_PASSWORD_LEN, PasswordHash, PasswordPolicy},
     record::{Bindings, EndReason, MAX_PAYLOAD, Payload, SessionInfo, SessionRecord, Tombstone},
     signal::{

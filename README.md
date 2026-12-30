@@ -117,6 +117,26 @@ After a complete sign-in, every factor passed, the gate remembers the address fo
 
 They are personal data. The store keeps only keyed digests, never the address. Call `forget_known_addresses(user)` when you delete an account.
 
+## A passkey before a dangerous action
+
+Instead of typing a code, the signed-in person confirms one action with Windows Hello, Touch ID or a phone:
+
+```rust
+use auth_gate::{Assertion, PASSKEY_ALGORITHMS};
+
+// The page that asks names the action: the passkey prompt never does.
+let challenge = gate.action_challenge(member.user(), member.session_id(), "delete project 42")?;
+// navigator.credentials.get({ publicKey: { challenge, userVerification: "required" } }), then:
+gate.check_passkey(member.user(), member.session_id(), "delete project 42", &rp, Assertion {
+    credential, client_data_json, authenticator_data, signature,
+}, &client)?;
+```
+
+- The challenge works once, for a minute, and only for that account, session and action text.
+- The person must be verified (a PIN, a face, a fingerprint), not just touch the key, and the passkey must be the account's own. Its signature counter must move forward.
+- Each account gets 10 checks per 15 minutes, a count of their own, apart from sign-in and from `check_totp`. It never locks the account.
+- At registration, put `PASSKEY_ALGORITHMS` in `pubKeyCredParams`, so the browser only offers keys the gate accepts.
+
 ## What it stops
 
 | Threat | Defence |
@@ -131,6 +151,7 @@ They are personal data. The store keeps only keyed digests, never the address. C
 | code guessing | at most 3 codes per prompt; 10 wrong codes an hour lock the code step, doubling, while recovery codes and passkeys still work |
 | replayed codes and challenges | each TOTP step, recovery code, and challenge works once, across nodes sharing a store |
 | cloned passkeys | the signature counter must increase |
+| a dangerous action from a hijacked session | a passkey proof bound to the session and the action, with the person verified, once and for a minute |
 | bans and suspensions | a ban ends every session at once; a standing re-read every few minutes and when a timed standing lifts |
 
 ## Documentation

@@ -11,6 +11,17 @@
 
 ## [Unreleased]
 
+### Added (0.6.1)
+
+- A passkey as proof for one dangerous action: `action_challenge` and
+  `check_passkey`, with `Assertion`. The challenge works once, for
+  `ACTION_PROOF_TTL` (a minute), and only for the account, the session and
+  the action text it was made for. User verification is required, the
+  passkey must be the account's own, and its counter must move forward.
+  `ACTION_PROOF_CHECKS` per `STEP_UP_PERIOD`, a count of its own that never
+  locks the account.
+- `PASSKEY_ALGORITHMS`, the COSE ids to put in `pubKeyCredParams`.
+
 ### Changed
 
 - Sign-in limits in place of the account lock. Every limit counts a place

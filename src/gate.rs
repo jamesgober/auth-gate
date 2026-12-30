@@ -13,7 +13,7 @@ use crate::{
     keys::GateKeys,
     memory::{MemoryIdentities, MemorySessions},
     otp::{self, TotpSecret},
-    passkey::{self, PasskeyError, RelyingParty},
+    passkey::{self, Assertion, PasskeyError, RelyingParty},
     password::{Hasher, PasswordHash, PasswordPolicy},
     record::{Bindings, EndReason, Payload, SessionInfo, SessionRecord},
     signal::{MemorySignals, Signal, SignalKind, SignalSink},
@@ -82,6 +82,15 @@ pub const STEP_UP_CHECKS: u8 = 10;
 
 /// The period [`STEP_UP_CHECKS`] counts in.
 pub const STEP_UP_PERIOD: Duration = Duration::from_secs(15 * 60);
+
+/// How long a challenge from [`AuthGate::action_challenge`] works.
+pub const ACTION_PROOF_TTL: Duration = Duration::from_secs(60);
+
+/// Passkey proofs [`AuthGate::check_passkey`] checks for one account per
+/// [`STEP_UP_PERIOD`], right or wrong. Past that it refuses unchecked until
+/// the next period; it never locks the account. A count of its own, apart
+/// from [`STEP_UP_CHECKS`] and from sign-in.
+pub const ACTION_PROOF_CHECKS: u8 = 10;
 
 /// What the client presented, and where from.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1542,6 +1551,162 @@ impl AuthGate {
                 failed(FailureReason::Banned)
             }
             Err(_) => failed(FailureReason::Unavailable),
+        }
+    }
+
+    /// A challenge for a passkey proof of one action, for
+    /// `navigator.credentials.get` (its bytes; set `userVerification:
+    /// "required"`). It works for [`ACTION_PROOF_TTL`], once, and only for
+    /// this account, this session and this `action`: a short text or digest
+    /// naming what the person is about to do, the same one
+    /// [`check_passkey`](Self::check_passkey) is given.
+    ///
+    /// What the person sees (Windows Hello, Touch ID, a phone) never names
+    /// the action. The page that asks must say what it is.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::Random`].
+    pub fn action_challenge(
+        &self,
+        user: UserId,
+        session: SessionId,
+        action: &str,
+    ) -> Result<Challenge, AuthError> {
+        let context = challenge::action_context(&self.keys, session.as_bytes(), action.as_bytes());
+        challenge::issue_in(
+            &self.keys,
+            Purpose::ActionProof,
+            Some(user),
+            self.clock.now() + ACTION_PROOF_TTL,
+            &context,
+        )
+    }
+
+    /// Check a passkey proof for one dangerous action: an assertion over a
+    /// challenge from [`action_challenge`](Self::action_challenge) for the
+    /// same account, session and `action`. The person must have been
+    /// verified (a PIN, a face, a fingerprint), not just touched the key,
+    /// whatever the [`RelyingParty`] says; the passkey must be the
+    /// account's own; its signature counter must move forward; and the
+    /// challenge works once. [`ACTION_PROOF_CHECKS`] per [`STEP_UP_PERIOD`]
+    /// are checked for an account; past that it refuses unchecked, and never
+    /// locks the account.
+    ///
+    /// Call it with the signed-in session's account and id: without a
+    /// session there is nothing to prove.
+    ///
+    /// # Errors
+    ///
+    /// A [`Failure`]: [`FailureReason::Passkey`] with the check that failed,
+    /// [`Locked`](FailureReason::Locked) past the count or for a locked
+    /// account, [`Banned`](FailureReason::Banned),
+    /// [`UnknownAccount`](FailureReason::UnknownAccount) or
+    /// [`Unavailable`](FailureReason::Unavailable).
+    pub fn check_passkey(
+        &self,
+        user: UserId,
+        session: SessionId,
+        action: &str,
+        rp: &RelyingParty,
+        proof: Assertion<'_>,
+        p: &Presented<'_>,
+    ) -> Result<(), Failure> {
+        let refuse = |reason| Err(Failure { reason });
+        let now = self.clock.now();
+        let fail = |e: PasskeyError| {
+            let kind = if e == PasskeyError::CounterRegressed {
+                SignalKind::PasskeyCloned
+            } else {
+                SignalKind::PasskeyFailed
+            };
+            self.report(kind, 80, p, Some(user), None, now);
+            Err(Failure {
+                reason: FailureReason::Passkey(e),
+            })
+        };
+        let account = match self.identities.account(user) {
+            Ok(Some(a)) => a,
+            Ok(None) => return refuse(FailureReason::UnknownAccount),
+            Err(_) => return refuse(FailureReason::Unavailable),
+        };
+        if account.standing.blocks_sign_in(now) {
+            self.report(SignalKind::SignInBlocked, 90, p, Some(user), None, now);
+            return refuse(if account.standing.ends_sessions(now) {
+                FailureReason::Banned
+            } else {
+                FailureReason::Locked
+            });
+        }
+        // Claimed before it is checked, as in check_totp.
+        let period_ms = duration_ms(STEP_UP_PERIOD).max(1);
+        let period = now.as_millis() / period_ms;
+        let until = UnixTime::from_millis((period + 1).saturating_mul(period_ms));
+        let claimed = (0..ACTION_PROOF_CHECKS).try_fold(false, |done, i| {
+            if done {
+                return Ok(true);
+            }
+            self.sessions.use_once(
+                challenge::action_key(&self.keys, user, period, i),
+                until,
+                now,
+            )
+        });
+        match claimed {
+            Ok(true) => {}
+            Ok(false) => {
+                self.report(SignalKind::SignInBlocked, 80, p, Some(user), None, now);
+                return refuse(FailureReason::Locked);
+            }
+            Err(_) => return refuse(FailureReason::Unavailable),
+        }
+        let client = match passkey::check_client(rp, proof.client_data_json, Ceremony::Get) {
+            Ok(c) => c,
+            Err(e) => return fail(e),
+        };
+        let context = challenge::action_context(&self.keys, session.as_bytes(), action.as_bytes());
+        let opened = challenge::open_in(
+            &self.keys,
+            &client.challenge,
+            Purpose::ActionProof,
+            now,
+            &context,
+        );
+        let Some(opened) = opened.filter(|o| o.user == Some(user)) else {
+            return fail(PasskeyError::Challenge);
+        };
+        let data = match passkey::check_authenticator(rp, proof.authenticator_data) {
+            Ok(d) => d,
+            Err(e) => return fail(e),
+        };
+        if data.flags & crate::webauthn::FLAG_UV == 0 {
+            return fail(PasskeyError::UserNotVerified);
+        }
+        let key = match self.identities.passkey(proof.credential) {
+            Ok(Some((owner, key))) if owner == user => key,
+            Ok(_) => return fail(PasskeyError::UnknownCredential),
+            Err(_) => return refuse(FailureReason::Unavailable),
+        };
+        if let Err(e) = passkey::verify_signature(
+            &key,
+            proof.authenticator_data,
+            proof.client_data_json,
+            proof.signature,
+        ) {
+            return fail(e);
+        }
+        match self.sessions.use_once(opened.once_key, opened.expires, now) {
+            Ok(true) => {}
+            Ok(false) => return fail(PasskeyError::Challenge),
+            Err(_) => return refuse(FailureReason::Unavailable),
+        }
+        match self
+            .identities
+            .advance_sign_count(proof.credential, data.sign_count)
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => fail(PasskeyError::CounterRegressed),
+            Err(_) => refuse(FailureReason::Unavailable),
         }
     }
 
