@@ -11,26 +11,6 @@
 
 ## [Unreleased]
 
-### Added (0.6.1)
-
-- A passkey as proof for one dangerous action: `action_challenge` and
-  `check_passkey`, with `Assertion`. The challenge works once, for
-  `ACTION_PROOF_TTL` (a minute), and only for the account, the session and
-  the action text it was made for. User verification is required, the
-  passkey must be the account's own, and its counter must move forward.
-  `ACTION_PROOF_CHECKS` per `STEP_UP_PERIOD`, a count of its own that never
-  locks the account.
-- `PASSKEY_ALGORITHMS`, the COSE ids to put in `pubKeyCredParams`.
-- The `IdentityStore::advance_sign_count` docs say why 0 after 0 must be
-  accepted (synced passkeys keep no counter) and that the compare and
-  store must be one step.
-
-### Changed (0.6.1)
-
-- The labels hashed under the challenge key each end with a zero byte, so
-  none is the beginning of another. At the upgrade, a code step that is
-  pending and the current `check_totp` count start afresh once.
-
 ### Changed
 
 - Sign-in limits in place of the account lock. Every limit counts a place
@@ -62,9 +42,23 @@
 - `IdentityStore::record_failure`, `record_unknown_failure`, `lock_until`
   and `clear_failures` are no longer called; they leave the trait in 0.7.
   A lock set by an older version is still honoured until it runs out.
+- The labels hashed under the challenge key each end with a zero byte, so
+  none is the beginning of another. At the upgrade, a code step that is
+  pending and the current `check_totp` count start afresh once.
 
 ### Added
 
+- A passkey as proof for one dangerous action: `action_challenge` and
+  `check_passkey`, with `Assertion`. The challenge works once, for
+  `ACTION_PROOF_TTL` (a minute), and only for the account, the session and
+  the action text it was made for. User verification is required, the
+  passkey must be the account's own, and its counter must move forward.
+  `ACTION_PROOF_CHECKS` per `STEP_UP_PERIOD`, a count of its own that never
+  locks the account.
+- `PASSKEY_ALGORITHMS`, the COSE ids to put in `pubKeyCredParams`.
+- The `IdentityStore::advance_sign_count` docs say why 0 after 0 must be
+  accepted (synced passkeys keep no counter) and that the compare and
+  store must be one step.
 - `PeerTrust`, `ThrottlePolicy`, `Limit`, `Backoff`, the `ThrottleStore`
   trait with `ThrottleKey`, `ThrottleKind`, `Pool` and `Place`, and
   `MemoryThrottle` (four bounded maps, so names without an account never
