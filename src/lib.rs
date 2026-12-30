@@ -108,7 +108,7 @@ pub use crate::{
     gate::{
         AuthGate, AuthGateBuilder, Authentication, CHALLENGE_TTL, CODE_ATTEMPTS, ClientChange,
         FAILURE_MESSAGE, Failure, FailureReason, Guest, Issued, LockoutPolicy, Member, Presented,
-        Refusal, SessionPolicy, SignIn, Verified,
+        Refusal, STEP_UP_CHECKS, STEP_UP_PERIOD, SessionPolicy, SignIn, Verified,
     },
     id::{Identifier, MAX_IDENTIFIER_LEN, SessionId, UserId},
     keys::{GateKeys, KeyRole, MIN_MASTER_LEN, TokenKeys},

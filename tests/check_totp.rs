@@ -1,5 +1,5 @@
 //! `AuthGate::check_totp`: a fresh authenticator code from a signed-in
-//! account, counted like a sign-in.
+//! account, on its own count.
 
 use std::{
     net::IpAddr,
@@ -95,31 +95,63 @@ fn a_fresh_code_passes_once() {
 }
 
 #[test]
-fn wrong_codes_lock_the_account_at_the_sign_in_limit() {
+fn checks_are_capped_per_period_without_locking_the_account() {
     let w = world();
     let (user, secret) = with_totp(&w);
     let wrong = wrong_code(&secret, w.gate.now());
-    for i in 1..=LIMIT {
-        assert!(!locked(&w, user), "locked early, after {} codes", i - 1);
+    for _ in 0..STEP_UP_CHECKS {
         let r = w.gate.check_totp(user, &wrong, &client());
         assert_eq!(reason(r), FailureReason::WrongCode);
     }
-    assert!(locked(&w, user), "locked after {LIMIT} wrong codes");
-    assert!(w.signals.kinds().contains(&SignalKind::AccountLocked));
-    // Locked: the right code is refused too, and so is the password.
+    // The period's checks are used up: even the right code waits.
     let right = totp_now(&secret, w.gate.now()).unwrap();
     assert_eq!(
         reason(w.gate.check_totp(user, &right, &client())),
         FailureReason::Locked
     );
+    // The account itself is not locked: sign-in works.
+    assert!(!locked(&w, user));
     assert!(matches!(
         w.gate.sign_in("a@example.com", PW, &client()),
-        SignIn::Failed(_)
+        SignIn::NeedsSecondFactor(_)
     ));
+    // The next period checks again.
+    w.clock.advance(STEP_UP_PERIOD);
+    let right = totp_now(&secret, w.gate.now()).unwrap();
+    assert_eq!(w.gate.check_totp(user, &right, &client()), Ok(()));
 }
 
 #[test]
-fn wrong_codes_and_wrong_passwords_share_one_counter() {
+fn sign_in_failures_and_step_up_codes_never_block_each_other() {
+    let w = world();
+    let (user, secret) = with_totp(&w);
+    // Wrong codes here don't count toward the sign-in lock.
+    let wrong = wrong_code(&secret, w.gate.now());
+    for _ in 0..STEP_UP_CHECKS {
+        let _ = w.gate.check_totp(user, &wrong, &client());
+    }
+    for _ in 0..LIMIT - 1 {
+        let _ = w
+            .gate
+            .sign_in("a@example.com", "not the password", &client());
+    }
+    assert!(
+        !locked(&w, user),
+        "step-up codes are not on the sign-in count"
+    );
+    // A stranger's wrong passwords lock sign-in; the signed-in owner's
+    // step-up check still works.
+    let _ = w
+        .gate
+        .sign_in("a@example.com", "not the password", &client());
+    assert!(locked(&w, user));
+    w.clock.advance(STEP_UP_PERIOD);
+    let right = totp_now(&secret, w.gate.now()).unwrap();
+    assert_eq!(w.gate.check_totp(user, &right, &client()), Ok(()));
+}
+
+#[test]
+fn a_right_code_clears_the_sign_in_count() {
     let w = world();
     let (user, secret) = with_totp(&w);
     for _ in 0..LIMIT - 1 {
@@ -127,29 +159,12 @@ fn wrong_codes_and_wrong_passwords_share_one_counter() {
             .gate
             .sign_in("a@example.com", "not the password", &client());
     }
-    assert!(!locked(&w, user));
-    let wrong = wrong_code(&secret, w.gate.now());
-    let _ = w.gate.check_totp(user, &wrong, &client());
-    assert!(
-        locked(&w, user),
-        "the code after nine wrong passwords locks"
-    );
-}
-
-#[test]
-fn a_right_code_clears_the_count() {
-    let w = world();
-    let (user, secret) = with_totp(&w);
-    let wrong = wrong_code(&secret, w.gate.now());
-    for _ in 0..LIMIT - 1 {
-        let _ = w.gate.check_totp(user, &wrong, &client());
-    }
     let right = totp_now(&secret, w.gate.now()).unwrap();
     assert_eq!(w.gate.check_totp(user, &right, &client()), Ok(()));
-    // The count started again: one more wrong code does not lock.
-    w.clock.advance(Duration::from_secs(30));
-    let wrong = wrong_code(&secret, w.gate.now());
-    let _ = w.gate.check_totp(user, &wrong, &client());
+    // The count started again: one more wrong password does not lock.
+    let _ = w
+        .gate
+        .sign_in("a@example.com", "not the password", &client());
     assert!(!locked(&w, user));
 }
 
@@ -250,12 +265,12 @@ fn two_requests_racing_with_one_code() {
         assert_eq!(passed, 1, "round {round}: {results:?}");
         let loser = results.into_iter().find(Result::is_err).unwrap();
         assert_eq!(reason(loser), FailureReason::Replayed, "round {round}");
-        w.clock.advance(Duration::from_secs(30));
+        w.clock.advance(STEP_UP_PERIOD);
     }
 }
 
-/// Many wrong codes at once: no more than the limit are ever checked; the
-/// rest are refused as locked, unchecked.
+/// Many wrong codes at once: no more than the period's checks are ever
+/// made; the rest are refused unchecked, and the account stays unlocked.
 #[test]
 fn a_burst_of_wrong_codes_never_gets_past_the_limit() {
     let w = world();
@@ -278,11 +293,15 @@ fn a_burst_of_wrong_codes_never_gets_past_the_limit() {
         .iter()
         .filter(|r| **r == FailureReason::WrongCode)
         .count();
-    assert!(checked <= LIMIT as usize, "{checked} codes checked");
+    assert_eq!(
+        checked,
+        usize::from(STEP_UP_CHECKS),
+        "{checked} codes checked"
+    );
     assert!(
         reasons
             .iter()
             .all(|r| matches!(r, FailureReason::WrongCode | FailureReason::Locked))
     );
-    assert!(locked(&w, user));
+    assert!(!locked(&w, user), "step-up codes never lock the account");
 }

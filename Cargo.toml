@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "auth-gate"
-version = "0.5.3"
+version = "0.5.4"
 
 # Minimum Supported Rust Version (MSRV)
 rust-version = "1.85"

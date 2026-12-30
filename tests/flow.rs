@@ -712,6 +712,37 @@ fn passkeys() {
         f.reason(),
         FailureReason::Passkey(PasskeyError::UnknownCredential)
     );
+
+    // Failed passwords lock the account; the passkey still signs in, since
+    // it can't be guessed.
+    for _ in 0..LockoutPolicy::default().failures {
+        let _ = w.gate.sign_in("a@x.io", "not the password", &client());
+    }
+    assert!(matches!(
+        w.gate.sign_in("a@x.io", PW, &client()),
+        SignIn::Failed(_)
+    ));
+    let ch = w.gate.passkey_challenge().unwrap();
+    let (ad, cd, sig) = assert_with(4, &ch);
+    assert!(matches!(
+        w.gate.sign_in_passkey(&rp, cred, &cd, &ad, &sig, &client()),
+        SignIn::Verified(_)
+    ));
+    // A ban still refuses it.
+    w.gate
+        .set_standing(
+            user,
+            Standing::BannedPermanent {
+                decision: Decision::new("spam", Actor::System, w.gate.now()),
+            },
+        )
+        .unwrap();
+    let ch = w.gate.passkey_challenge().unwrap();
+    let (ad, cd, sig) = assert_with(5, &ch);
+    let SignIn::Failed(f) = w.gate.sign_in_passkey(&rp, cred, &cd, &ad, &sig, &client()) else {
+        panic!("a banned account's passkey must not sign in")
+    };
+    assert_eq!(f.reason(), FailureReason::Banned);
 }
 
 #[test]
