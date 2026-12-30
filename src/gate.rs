@@ -71,6 +71,14 @@ pub enum ClientChange {
 /// counts toward the account lock).
 pub const CODE_ATTEMPTS: u8 = 3;
 
+/// Codes [`AuthGate::check_totp`] checks for one account per
+/// [`STEP_UP_PERIOD`], right or wrong. Past that it refuses unchecked until
+/// the next period; it never locks the account.
+pub const STEP_UP_CHECKS: u8 = 10;
+
+/// The period [`STEP_UP_CHECKS`] counts in.
+pub const STEP_UP_PERIOD: Duration = Duration::from_secs(15 * 60);
+
 /// Automatic locking after failed sign-ins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LockoutPolicy {
@@ -1180,12 +1188,19 @@ impl AuthGate {
     }
 
     /// Ask a signed-in account for a fresh authenticator code, for example
-    /// before a dangerous action. Wrong codes count exactly as they do at
-    /// sign-in: the same limit, window and lock, shared with the sign-in
-    /// counter. A code works once (a second request with the same code is
-    /// refused, even when both arrive together), and recovery codes are not
-    /// accepted here. Every refusal shows the same
-    /// [`message`](Failure::message); [`Failure::reason`] is for audit.
+    /// before a dangerous action. Each account gets [`STEP_UP_CHECKS`] checks
+    /// per [`STEP_UP_PERIOD`], right or wrong, counted before the code is
+    /// checked, so requests sent together can't get past it; then it refuses
+    /// until the next period. This count is its own: failed sign-ins don't
+    /// use it up, and a sign-in lock doesn't refuse it (only the standing
+    /// does). A right code also clears the sign-in failure count. A code
+    /// works once (a second request with the same code is refused, even when
+    /// both arrive together), and recovery codes are not accepted here.
+    /// Every refusal shows the same [`message`](Failure::message);
+    /// [`Failure::reason`] is for audit.
+    ///
+    /// The answer is good for this request only: run the one action it
+    /// guards in the same request, and ask again for the next one.
     ///
     /// This is for an account with a confirmed authenticator. Enrolment
     /// uses [`confirm_totp`](Self::confirm_totp).
@@ -1224,14 +1239,7 @@ impl AuthGate {
             Ok(None) => return refuse(FailureReason::UnknownAccount),
             Err(_) => return refuse(FailureReason::Unavailable),
         };
-        // Counted before it is checked, as at sign-in: the store's atomic
-        // increment is the gate, so codes sent together cannot all be tried
-        // past the limit.
-        let attempt = match self.attempt(&account, p, now) {
-            Ok(a) => a,
-            Err(_) => return refuse(FailureReason::Unavailable),
-        };
-        if blocked(&account, now) || attempt == Attempt::OverLimit {
+        if account.standing.blocks_sign_in(now) {
             self.report(SignalKind::SignInBlocked, 90, p, Some(user), None, now);
             return refuse(if account.standing.ends_sessions(now) {
                 FailureReason::Banned
@@ -1239,13 +1247,37 @@ impl AuthGate {
                 FailureReason::Locked
             });
         }
+        // Claimed before it is checked: each claim is single-use in the
+        // session store, so codes sent together cannot all be tried past the
+        // period's count, on any node that shares the store.
+        let period_ms = duration_ms(STEP_UP_PERIOD).max(1);
+        let period = now.as_millis() / period_ms;
+        let until = UnixTime::from_millis((period + 1).saturating_mul(period_ms));
+        let claimed = (0..STEP_UP_CHECKS).try_fold(false, |done, i| {
+            if done {
+                return Ok(true);
+            }
+            self.sessions.use_once(
+                challenge::step_up_key(&self.keys, user, period, i),
+                until,
+                now,
+            )
+        });
+        match claimed {
+            Ok(true) => {}
+            Ok(false) => {
+                self.report(SignalKind::SignInBlocked, 80, p, Some(user), None, now);
+                return refuse(FailureReason::Locked);
+            }
+            Err(_) => return refuse(FailureReason::Unavailable),
+        }
         let step = account
             .totp
             .as_ref()
             .filter(|t| t.confirmed)
             .and_then(|t| otp::totp_check(&t.secret, code, now));
         let Some(step) = step else {
-            self.failed_attempt(&account, attempt, p, now, SignalKind::FactorFailed);
+            self.report(SignalKind::FactorFailed, 70, p, Some(user), None, now);
             return refuse(FailureReason::WrongCode);
         };
         // The store moves the last used step forward only if this one is
@@ -1254,7 +1286,6 @@ impl AuthGate {
             Ok(true) => {}
             Ok(false) => {
                 self.report(SignalKind::FactorReplayed, 80, p, Some(user), None, now);
-                self.failed_attempt(&account, attempt, p, now, SignalKind::FactorFailed);
                 return refuse(FailureReason::Replayed);
             }
             Err(_) => return refuse(FailureReason::Unavailable),
@@ -1423,7 +1454,9 @@ impl AuthGate {
         // it signs in, but proves no second factor for step-up rules.
         let verified_user = data.flags & crate::webauthn::FLAG_UV != 0;
         match self.identities.account(user) {
-            Ok(Some(a)) if !blocked(&a, now) => {
+            // A passkey can't be guessed: only the standing refuses it, not
+            // the lock that failed passwords set.
+            Ok(Some(a)) if !a.standing.blocks_sign_in(now) => {
                 let _ = self.identities.clear_failures(user);
                 SignIn::Verified(Verified {
                     user,

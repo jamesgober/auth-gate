@@ -13,6 +13,27 @@
 
 ---
 
+## [0.5.4] - 2026-12-30
+
+### Changed
+
+- Passkeys and the step-up check no longer wait out a sign-in lock. A
+  passkey sign-in is refused only by the account's standing.
+- `AuthGate::check_totp` has its own count: `STEP_UP_CHECKS` (10) codes per
+  account per `STEP_UP_PERIOD` (15 minutes), right or wrong, counted before
+  the code is checked. Past that it refuses until the next period, and it
+  never locks the account. Failed sign-ins don't use it up, and its codes
+  don't count toward the sign-in limit. A right code still clears the
+  sign-in failure count.
+
+### Added
+
+- `STEP_UP_CHECKS` and `STEP_UP_PERIOD`.
+
+See [`docs/release/v0.5.4.md`](./docs/release/v0.5.4.md).
+
+---
+
 ## [0.5.3] - 2026-12-30
 
 ### Added

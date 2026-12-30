@@ -15,7 +15,7 @@ Everything is re-exported at the crate root; `webauthn` holds the WebAuthn parse
 | `sign_out`, `end_session`, `sign_out_everywhere`, `sessions_of` | ending sessions |
 | `create_account`, `hash_password`, `change_password`, `set_standing` | accounts |
 | `enroll_totp`, `confirm_totp`, `remove_totp`, `new_recovery_codes` | second factors |
-| `check_totp(user, code, &Presented) -> Result<(), Failure>` | a fresh code from a signed-in account (before a dangerous action), counted like a sign-in |
+| `check_totp(user, code, &Presented) -> Result<(), Failure>` | a fresh code from a signed-in account (before a dangerous action), on its own count (`STEP_UP_CHECKS` per `STEP_UP_PERIOD`) |
 | `passkey_registration`, `register_passkey`, `passkey_challenge` | passkeys |
 | `purge` | drop expired sessions and spent challenges (timer) |
 

@@ -121,6 +121,16 @@ pub(crate) fn attempt_key(keys: &GateKeys, once_key: &[u8; 32], i: u8) -> [u8; 3
     h.finalize()
 }
 
+/// The single-use key for step-up check `i` of `user` in `period`.
+pub(crate) fn step_up_key(keys: &GateKeys, user: UserId, period: u64, i: u8) -> [u8; 32] {
+    let mut h = mac::Blake3Mac::new(&keys.challenge);
+    h.update(b"step-up");
+    h.update(&user.as_u128().to_be_bytes());
+    h.update(&period.to_be_bytes());
+    h.update(&[i]);
+    h.finalize()
+}
+
 /// Decode a challenge's text form.
 pub(crate) fn from_text(text: &str) -> Option<[u8; RAW_LEN]> {
     let mut raw = [0u8; RAW_LEN];
