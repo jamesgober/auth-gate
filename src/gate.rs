@@ -1238,6 +1238,10 @@ impl AuthGate {
     /// cleared it. The address is remembered too. The password is the
     /// proof; a session alone never gets a cookie.
     ///
+    /// `user` and `session` must come from [`authenticate`](Self::authenticate)
+    /// for this request: the gate doesn't look the session up again. Ask
+    /// only in a session you'd otherwise trust.
+    ///
     /// Counted like [`check_totp`](Self::check_totp): [`STEP_UP_CHECKS`]
     /// per [`STEP_UP_PERIOD`] per account, a count of its own, right or
     /// wrong, that never locks the account or touches its sign-in limits.

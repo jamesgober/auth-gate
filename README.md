@@ -77,11 +77,11 @@ match gate.authenticate(&client.token(cookie_value)) {
 
 Guessing stays expensive, and nobody can lock you out of your own account by typing wrong passwords for it. There is no automatic account lock. A browser that signed in to the account before, and a passkey, always get in. On a new browser at a new place you may have to wait while somebody is guessing; the tables below say how long.
 
-- **One address and one name:** 5 failures in 15 minutes pause that pair for 15 minutes, doubling up to a day while it goes on. After 20 failures in a day the pair gets one check every 15 minutes instead, so a neighbour behind the same address can't shut the owner out for the day. IPv6 counts by /64, and by /48 with 20.
+- **One address and one name:** 5 failures in 15 minutes pause that pair for 15 minutes, doubling up to a day while it goes on. After 20 failures in a day the pair gets one check every 15 minutes instead of being refused. IPv6 counts by /64, and by /48 with 20.
 - **One address across every name:** 50 failures in 15 minutes pause the address (200 for an IPv6 /48). A right password from it gives back its own place, never the others'.
 - **The name alone:** after 20 failures in 15 minutes its checks are rationed, never locked. Addresses with fewer than three failures on the name get one check every 30 seconds; the rest share one every 2 minutes. An address the account signed in from before has an allowance of its own of 5 failures in 15 minutes (see Known addresses).
 - **A known browser** (one that signed in to the account before) skips all of that, with an allowance of its own of 5 failures. It shows this with a signed cookie from `device_token`. Past the allowance it signs in the normal way.
-- **Codes at sign-in:** 10 wrong codes in an hour lock the code step for an hour, doubling up to a day, per account. A known browser has its own count. Recovery codes have their own limit of 1,000 an hour, and passkeys still work. Whoever got there knew the password: `SignalKind::WrongCodes` and `SignalKind::CodeStepLocked` should tell the owner to change it.
+- **Codes at sign-in:** 10 wrong codes in an hour lock the code step for an hour, doubling up to a day, per account. A known browser has its own count. Recovery codes have their own limit of 1,000 an hour, and passkeys still work. A mistyped recovery code ends that prompt: sign in again and type it once more. Whoever got there knew the password: `SignalKind::WrongCodes` and `SignalKind::CodeStepLocked` should tell the owner to change it.
 - Every refusal shows the same message, right password or not: "That didn't work. If you're sure, wait a minute or use a browser you've signed in with before."
 
 ```rust
@@ -99,31 +99,32 @@ if let SignIn::Verified(proof) = gate.sign_in(name, password, &client) {
 }
 ```
 
-`change_password` and `confirm_password` also return a known-browser cookie, so the browser that changed the password, or that confirmed it once while signed in, stays known. A password change voids every other one. Call `change_password` only after a proof of identity (the old password, or the link from a reset email), never from a bare session.
+`change_password` and `confirm_password` also return a known-browser cookie, so the browser that changed the password, or that confirmed it once while signed in, stays known. A password change voids every other one. Call `change_password` only after a proof of identity (the old password, or the link from a reset email), never from a bare session. Ask for the password again with `confirm_password` only in a session you'd otherwise trust, and only for a session id you checked is real: it gives that session a cookie.
 
 **Say whether the address is real.** The default is `PeerTrust::Unknown`: the limits by address are off, because behind a proxy everybody has the proxy's address. With `PeerTrust::Unknown` there's only one bucket, so one stranger takes every place from an owner on a new browser, and a name gets about 2,900 checked guesses a day. A browser that signed in before and a passkey still get in, and no address is remembered. The gate reports `SignalKind::AddressesNotTrusted` once when it is built, and `peer_trust()` says how it runs. With `PeerTrust::Real` and nearly every request from one address, it reports `SignalKind::AddressShared`, and an address it can't use (none, `0.0.0.0`, loopback) reports `AddressesNotTrusted` once: check the proxy settings. Say `Real` behind a proxy by mistake and one stranger with 50 wrong passwords pauses the proxy's address, and with it every new browser on the site. If the address comes from a header your proxy sets, the proxy must overwrite that header: a client can send it too, and would then pick its own address.
 
-Checked guesses against one account in a day, with the defaults and an attacker who knows the rules and paces itself (from `tests/limits_day.rs`, on a simulated clock, best of three ways to play):
+Checked guesses against one account in a day, with the defaults and an attacker who knows the rules and paces itself (from `tests/limits_day.rs` and `tests/limits_day_more.rs`, on a simulated clock; the worse figure of the two):
 
 | Addresses | Checked guesses a day |
 |---|---|
 | 1 | 112 |
 | 4 | 172 |
-| 10 | 287 |
-| 100 | 1,920 |
-| 1,000 or more | 3,620 (the most an account gets) |
+| 10 | 291 |
+| 100 | about 2,000 |
+| 1,000 or more | about 3,700 (the most an account gets) |
 | one IPv6 /48, any number of /64s | 1,920 |
 | `PeerTrust::Unknown`, any number | 2,900 |
 
-How long the owner waits on a new browser at a new address, trying once a minute while the attack runs:
+How long the owner waits on a new browser at a new address, trying once a minute while the attack runs. One typo first adds about a minute.
 
-| Attacking addresses | Right the first time | One typo first |
+| Attacking addresses | Attack just starting | An hour into the attack |
 |---|---|---|
-| 1 to 10 | no wait | 1 minute |
-| 100 | about 80 minutes | about 80 minutes |
-| 1,000 | most of the day | most of the day |
+| 1 to 4 | no wait | no wait |
+| 10 | 8 minutes | no wait |
+| 100 | about 2.5 hours | about 85 minutes |
+| 1,000 | all day | all day |
 
-One attacker behind the owner's own address (the same home or office) gets about 480 checked guesses a day. The owner there waits up to an hour on a new browser, and never with a browser that signed in before. At an address the account signed in from before, the owner shares that address's allowance with anyone else there; on a browser that signed in before, or with a passkey, the owner gets straight in.
+One attacker behind the owner's own address (the same home, office or mobile network) gets about 500 checked guesses a day. On a new browser there, the owner can be held out for as long as the attack goes on, and at an address the account signed in from before as well: the gate can't tell the two apart. The ways in are a browser that signed in before, a passkey, or another connection, such as a phone's mobile data.
 
 ### Known addresses
 
