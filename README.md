@@ -101,7 +101,7 @@ if let SignIn::Verified(proof) = gate.sign_in(name, password, &client) {
 
 `change_password` and `confirm_password` also return a known-browser cookie, so the browser that changed the password, or that confirmed it once while signed in, stays known. A password change voids every other one. Call `change_password` only after a proof of identity (the old password, or the link from a reset email), never from a bare session. Ask for the password again with `confirm_password` only in a session you'd otherwise trust, and only for a session id you checked is real: it gives that session a cookie. Each session gets 10 wrong tries in its life, on top of the account's 10 per 15 minutes; after that the person signs in again.
 
-**Say whether the address is real.** The default is `PeerTrust::Unknown`: the limits by address are off, because behind a proxy everybody has the proxy's address. With `PeerTrust::Unknown` there's only one bucket, so one stranger takes every place from an owner on a new browser, and a name gets about 2,900 checked guesses a day. A browser that signed in before and a passkey still get in, and no address is remembered. The gate reports `SignalKind::AddressesNotTrusted` once when it is built, and `peer_trust()` says how it runs. With `PeerTrust::Real` and nearly every request from one address, it reports `SignalKind::AddressShared`, and an address it can't use (none, `0.0.0.0`, loopback) reports `AddressesNotTrusted` once: check the proxy settings. Say `Real` behind a proxy by mistake and one stranger with 50 wrong passwords pauses the proxy's address, and with it every new browser on the site. If the address comes from a header your proxy sets, the proxy must overwrite that header: a client can send it too, and would then pick its own address.
+**Say whether the address is real.** The default is `PeerTrust::Unknown`: the limits by address are off, because behind a proxy everybody has the proxy's address. With `PeerTrust::Unknown` there's only one bucket, so one stranger takes every place from an owner on a new browser, and a name gets about 2,900 checked guesses a day. A browser that signed in before and a passkey still get in, and no address is remembered. The gate reports `SignalKind::AddressesNotTrusted` once when it is built, and `peer_trust()` says how it runs. With `PeerTrust::Real` and nearly every request from one address, it reports `SignalKind::AddressShared`, and an address it can't use (none, `0.0.0.0`, loopback) reports `AddressesNotTrusted` once: check the proxy settings. Such an address counts as no address, so everybody behind it shares one ration, as with `Unknown`. That is what you get when you try a program on one PC, or when the proxy setting is missing. Say `Real` behind a proxy by mistake and one stranger with 50 wrong passwords pauses the proxy's address, and with it every new browser on the site. If the address comes from a header your proxy sets, the proxy must overwrite that header: a client can send it too, and would then pick its own address.
 
 Checked guesses against one account in a day, with the defaults and an attacker who knows the rules and paces itself (from `tests/limits_day.rs` and `tests/limits_day_more.rs`, on a simulated clock; the worse figure of the two):
 
@@ -124,7 +124,7 @@ How long the owner waits on a new browser at a new address, trying once a minute
 | 100 | about 2.5 hours | about 85 minutes |
 | 1,000 | all day | all day |
 
-One attacker behind the owner's own address (the same home, office or mobile network) gets about 500 checked guesses a day. On a new browser there, the owner can be held out for as long as the attack goes on, and at an address the account signed in from before as well: the gate can't tell the two apart. The ways in are a browser that signed in before, a passkey, or another connection, such as a phone's mobile data.
+One attacker behind the owner's own address (the same home, office or mobile network) gets about 500 checked guesses a day. On a new browser there, the owner can be held out for as long as the attack goes on, and at an address the account signed in from before as well: the gate can't tell the two apart. The ways in are a browser that signed in before, a passkey, or another connection, such as a phone's mobile data. How long the owner waits there depends on how the attacker paces itself. Against one who tries every 10 seconds, at an address the account hasn't signed in from, the owner can wait most of a day; at an address it has, a few minutes.
 
 ### Known addresses
 
@@ -136,10 +136,10 @@ The limits don't make a refused sign-in cheap: each still costs a full Argon2id 
 
 ### Checking passwords yourself
 
-Whoever can use the gate should. A program whose own database checks the password, and so never hands out a hash, can still have these limits with `SignInLimits`. The gate runs on it, so both run the same code. Ask before each check and settle the answer once:
+Whoever can use the gate should. A program whose own database checks the password, and so never hands out a hash, can still have these limits with `SignInLimits`. The gate runs on it, so both run the same code. Ask before each check, say whether a code follows the password, and settle the answer once:
 
 ```rust
-use auth_gate::{Credential, SignInLimits};
+use auth_gate::{Credential, Passed, SignInLimits, Steps};
 
 let limits = SignInLimits::builder(keys)
     .peer_trust(PeerTrust::Real)
@@ -148,16 +148,37 @@ let limits = SignInLimits::builder(keys)
 
 // A value you change with every new password and keep with it; a counter is fine.
 let cred = Credential::from_version(&password_version.to_be_bytes());
-match limits.check(name, user_id, Some(&cred), &client) {
-    Ok(attempt) if db_checks_password(name, password) => {
-        let cookie = attempt.right()?; // the known-browser cookie
-    }
+let steps = if has_code_step { Steps::PasswordThenCode } else { Steps::Password };
+match limits.check(name, user_id, Some(&cred), steps, &client) {
+    Ok(attempt) if db_checks_password(name, password) => match attempt.right()? {
+        Passed::In(cookie) => { /* signed in: set the known-browser cookie */ }
+        Passed::Code(ticket) => { /* ask for the code; keep ticket.as_str() with the sign-in */ }
+    },
     Ok(attempt) => attempt.wrong(),
     Err(_) => { /* hash a dummy value all the same, then show FAILURE_MESSAGE */ }
 }
 ```
 
-Pass `None` as the user for a name without an account: it is counted the same way. A try dropped without an answer counts as wrong; `give_back` is for a store error or a right password on an account that may not sign in. Every refusal, and every name without an account, should still cost one full password hash against a dummy value, so a refusal looks and takes like a wrong password. `check_code` counts codes at sign-in, `check_confirm` a password asked again in a session, and `password_set` gives the browser that set a new password its cookie and voids the others.
+The code comes in the next request, with the ticket and the account's credential as it is then:
+
+```rust
+let tried = if looks_like_a_recovery_code(code) {
+    limits.check_recovery_code(user_id, &ticket, &cred, &client)
+} else {
+    limits.check_code(user_id, &ticket, &cred, &client)
+};
+match tried {
+    Ok(attempt) if db_checks_code(user_id, code) => {
+        let cookie = attempt.right()?; // signed in, with the known-browser cookie
+    }
+    Ok(attempt) => attempt.wrong(),
+    Err(_) => { /* FAILURE_MESSAGE; a bad or old ticket means: sign in again */ }
+}
+```
+
+The known-browser cookie comes only after every step. A cookie straight after the password would give somebody who has the password a known browser, and with it codes of its own, so say `Steps::PasswordThenCode` for every account with a code step. A code is checked only with a ticket from a right password in the last 5 minutes, at most 3 wrong ones a ticket, and a new password voids the ticket. The account's codes are counted together, with one count of their own for all its known browsers, however many cookies there are. Choose `check_recovery_code` by the shape of the code, never because the form says so: recovery codes have a count of 1,000 an hour, since each works once and they are long. Refusing an authenticator code that was used before is your part.
+
+Pass `None` as the user for a name without an account: it is counted the same way. A try dropped without an answer counts as wrong; `give_back` is for a store error or a right password on an account that may not sign in. Every refusal, and every name without an account, should still cost one full password hash against a dummy value, so a refusal looks and takes like a wrong password. `check_confirm` counts a password asked again in a session. `password_set` gives the browser that set a new password its cookie and voids the others, so the version must change with the password: it refuses an empty one, or the same as the old. The limits send their own signals; `SignInFailed`, `FactorFailed` and `SignInBlocked` for a banned account are yours to send.
 
 ## A passkey before a dangerous action
 

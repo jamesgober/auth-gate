@@ -9,7 +9,9 @@ use std::sync::Arc;
 use crate::{
     device::{self, DeviceToken, Known},
     error::AuthError,
-    gate::{FailureReason, Presented, STEP_UP_CHECKS, STEP_UP_PERIOD},
+    gate::{
+        CHALLENGE_TTL, CODE_ATTEMPTS, FailureReason, Presented, STEP_UP_CHECKS, STEP_UP_PERIOD,
+    },
     id::{Identifier, SessionId, UserId},
     keys::GateKeys,
     signal::{MemorySignals, Signal, SignalKind, SignalSink},
@@ -27,10 +29,11 @@ pub(crate) const SESSION_CONFIRMS: u8 = 10;
 /// so it never hands out a hash. Whoever can use [`AuthGate`](crate::AuthGate)
 /// should: it does all of this already, on this same code.
 ///
-/// Ask before each password check, settle the answer once:
+/// Ask before each password check, say whether a code follows, and settle
+/// the answer once:
 ///
 /// ```
-/// use auth_gate::{Credential, GateKeys, Presented, SignInLimits, UserId};
+/// use auth_gate::{Credential, GateKeys, Passed, Presented, SignInLimits, Steps, UserId};
 ///
 /// let limits = SignInLimits::builder(GateKeys::derive(&[7u8; 32])?).build()?;
 /// let user = UserId::from_u128(1);
@@ -39,12 +42,14 @@ pub(crate) const SESSION_CONFIRMS: u8 = 10;
 /// let cred = Credential::from_version(&version);
 /// let here = Presented::new();
 ///
-/// match limits.check("alice@example.com", Some(user), Some(&cred), &here) {
+/// match limits.check("alice@example.com", Some(user), Some(&cred), Steps::Password, &here) {
 ///     Ok(attempt) => {
 ///         let right = true; // the program's own password check
 ///         if right {
-///             let cookie = attempt.right()?; // the known-browser cookie
-///             # let _ = cookie;
+///             if let Passed::In(cookie) = attempt.right()? {
+///                 // Signed in: give the browser the known-browser cookie.
+///                 # let _ = cookie;
+///             }
 ///         } else {
 ///             attempt.wrong();
 ///         }
@@ -52,6 +57,45 @@ pub(crate) const SESSION_CONFIRMS: u8 = 10;
 ///     Err(refused) => {
 ///         // Hash a dummy value all the same, so a refusal looks and
 ///         // takes like a wrong password, and show FAILURE_MESSAGE.
+///         # let _ = refused;
+///     }
+/// }
+/// # Ok::<(), auth_gate::AuthError>(())
+/// ```
+///
+/// With a code after the password, the code comes in a later request. The
+/// right password gives a [`CodeTicket`], never a cookie; keep it with the
+/// sign-in and hand it in with the code:
+///
+/// ```
+/// use auth_gate::{Credential, GateKeys, Passed, Presented, SignInLimits, Steps, UserId};
+///
+/// let limits = SignInLimits::builder(GateKeys::derive(&[7u8; 32])?).build()?;
+/// let user = UserId::from_u128(1);
+/// let version = 3u64.to_be_bytes();
+/// let cred = Credential::from_version(&version);
+/// let here = Presented::new();
+///
+/// // First request: the password.
+/// let attempt = limits
+///     .check("alice@example.com", Some(user), Some(&cred), Steps::PasswordThenCode, &here)
+///     .unwrap();
+/// let Passed::Code(ticket) = attempt.right()? else { unreachable!() };
+/// let kept = ticket.as_str().to_owned(); // in the code form, or the sign-in's own state
+///
+/// // Second request: the code, with the ticket and the account's credential now.
+/// match limits.check_code(user, &kept, &cred, &here) {
+///     Ok(code) => {
+///         let right = true; // the program's own code check
+///         if right {
+///             let cookie = code.right()?; // signed in, with the cookie
+///             # let _ = cookie;
+///         } else {
+///             code.wrong();
+///         }
+///     }
+///     Err(refused) => {
+///         // Show FAILURE_MESSAGE. A bad or old ticket means: sign in again.
 ///         # let _ = refused;
 ///     }
 /// }
@@ -67,6 +111,13 @@ pub(crate) const SESSION_CONFIRMS: u8 = 10;
 /// - Settle each [`Try`] once: right, wrong, or given back (a banned
 ///   account, a store error). One dropped without an answer counts as
 ///   wrong.
+/// - Say [`Steps::PasswordThenCode`] for every account with a code step.
+///   A cookie before the code would give a stranger who has the password
+///   a known browser, with codes of its own.
+/// - The limits report their own signals (`SignInThrottled`,
+///   `CodeStepLocked`, `WrongCodes` and the rest). `SignInFailed`,
+///   `FactorFailed` and `SignInBlocked` for an account that may not sign
+///   in are the program's to send, as it sees them.
 pub struct SignInLimits {
     pub(crate) keys: GateKeys,
     pub(crate) limits: Limits,
@@ -213,6 +264,10 @@ impl<'a> Credential<'a> {
         Self(Source::Tag(tag))
     }
 
+    const fn is_empty(&self) -> bool {
+        matches!(self.0, Source::Version(v) if v.is_empty())
+    }
+
     fn tag_with(&self, keys: &GateKeys) -> [u8; 8] {
         match self.0 {
             Source::Version(v) => device::version_tag(keys, v),
@@ -252,6 +307,52 @@ impl std::error::Error for Refused {}
 
 const fn refused(reason: FailureReason) -> Refused {
     Refused { reason }
+}
+
+/// What follows a right password, said at [`SignInLimits::check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Steps {
+    /// The password is all: a right one signs the person in.
+    Password,
+    /// A code follows (from an authenticator, or a recovery code): a right
+    /// password gives a [`CodeTicket`], and the cookie comes with the code.
+    PasswordThenCode,
+}
+
+/// A right password, from [`Try::right`].
+#[must_use = "give the browser its cookie, or ask for the code"]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Passed {
+    /// Signed in ([`Steps::Password`]): give the browser this known-browser
+    /// cookie.
+    In(DeviceToken),
+    /// Ask for the code next ([`Steps::PasswordThenCode`]), and hand this
+    /// ticket in with it.
+    Code(CodeTicket),
+}
+
+/// A right password whose sign-in waits for a code: signed, it names the
+/// account and the password it was for, and lasts
+/// [`CHALLENGE_TTL`](crate::CHALLENGE_TTL). Keep it with the sign-in (a
+/// hidden field in the code form, or the sign-in's own state) and hand it
+/// to [`SignInLimits::check_code`] with the code. It opens nothing by itself:
+/// it only lets a code be checked, at most [`CODE_ATTEMPTS`](crate::CODE_ATTEMPTS)
+/// wrong ones, and a new password voids it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CodeTicket(String);
+
+impl CodeTicket {
+    /// The ticket's text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for CodeTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CodeTicket(..)")
+    }
 }
 
 impl SignInLimits {
@@ -310,7 +411,9 @@ impl SignInLimits {
     /// the known-browser cookie in `p`? `user` is the account's id, `None`
     /// for a name without an account: both are counted the same way.
     /// `cred` is the account's current [`Credential`]; without it no cookie
-    /// counts.
+    /// counts. `steps` says whether a code follows a right password: for a
+    /// name without an account, say what a real account would most often
+    /// have, so both answer alike.
     ///
     /// # Errors
     ///
@@ -320,6 +423,7 @@ impl SignInLimits {
         name: &str,
         user: Option<UserId>,
         cred: Option<&Credential<'_>>,
+        steps: Steps,
         p: &Presented<'_>,
     ) -> Result<Try<'_>, Refused> {
         let Ok(id) = Identifier::new(name) else {
@@ -331,7 +435,9 @@ impl SignInLimits {
             (Some(u), Some(c)) => self.known(u, c, p, now),
             _ => None,
         };
-        self.admit(&id, user, tag, device, p, now)
+        let mut attempt = self.admit(&id, user, tag, device, p, now)?;
+        attempt.steps = steps;
+        Ok(attempt)
     }
 
     /// The gate's way in: the identifier parsed and the cookie checked.
@@ -356,31 +462,104 @@ impl SignInLimits {
                 user,
                 tag,
                 peer: p.peer,
-                now,
+                steps: Steps::Password,
             }),
             Ok(None) => Err(refused(FailureReason::Throttled)),
             Err(_) => Err(refused(FailureReason::Unavailable)),
         }
     }
 
-    /// May a code at sign-in (an authenticator code, or a recovery code
-    /// when `recovery`) be checked now for `user`? A known browser, shown
-    /// by the cookie in `p` against `cred`, has a count of its own.
+    /// May an authenticator code be checked now for `user`, in the sign-in
+    /// that `ticket` (from [`Try::right`]) belongs to? `cred` is the
+    /// account's current [`Credential`]: a password changed since the
+    /// ticket voids it.
+    ///
+    /// The account's codes are counted together, 10 wrong ones an hour,
+    /// with one count of their own for the account's known browsers, so a
+    /// stranger who has the password can't lock the owner's browser out of
+    /// this step. One ticket takes at most [`CODE_ATTEMPTS`](crate::CODE_ATTEMPTS)
+    /// wrong codes; then the person signs in again. Refusing a code that
+    /// was used before (the same authenticator code twice) is the
+    /// program's part.
     ///
     /// # Errors
     ///
-    /// A [`Refused`]: [`CodeStepLocked`](FailureReason::CodeStepLocked)
-    /// when the code step is locked for now, or `Unavailable`.
+    /// A [`Refused`]: [`InvalidInput`](FailureReason::InvalidInput) for a
+    /// ticket that isn't good for this account and password, or is older
+    /// than [`CHALLENGE_TTL`](crate::CHALLENGE_TTL) (sign in again);
+    /// [`Locked`](FailureReason::Locked) when the ticket's codes are used
+    /// up; [`CodeStepLocked`](FailureReason::CodeStepLocked) when the code
+    /// step is locked for now; or `Unavailable`.
     pub fn check_code(
         &self,
         user: UserId,
+        ticket: &str,
+        cred: &Credential<'_>,
+        p: &Presented<'_>,
+    ) -> Result<CodeTry<'_>, Refused> {
+        self.ticket_code(user, ticket, cred, false, p)
+    }
+
+    /// The same for a recovery code: call this one when the code has the
+    /// shape of a recovery code, never because a form says so. Recovery
+    /// codes have a count of their own of
+    /// [`ThrottlePolicy::recovery`](crate::ThrottlePolicy) (1,000 an hour),
+    /// since each works once and they are long.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_code`](Self::check_code).
+    pub fn check_recovery_code(
+        &self,
+        user: UserId,
+        ticket: &str,
+        cred: &Credential<'_>,
+        p: &Presented<'_>,
+    ) -> Result<CodeTry<'_>, Refused> {
+        self.ticket_code(user, ticket, cred, true, p)
+    }
+
+    fn ticket_code(
+        &self,
+        user: UserId,
+        ticket: &str,
+        cred: &Credential<'_>,
         recovery: bool,
-        cred: Option<&Credential<'_>>,
         p: &Presented<'_>,
     ) -> Result<CodeTry<'_>, Refused> {
         let now = self.clock.now();
-        let device = cred.and_then(|c| self.known(user, c, p, now));
-        self.admit_code(user, device, recovery, p, now)
+        let tag = cred.tag_with(&self.keys);
+        let Some(id) =
+            device::open_ticket(&self.keys, ticket.as_bytes(), user, tag, CHALLENGE_TTL, now)
+        else {
+            return Err(refused(FailureReason::InvalidInput));
+        };
+        let own = match self.limits.admit_ticket(
+            &self.keys,
+            user,
+            &id,
+            CHALLENGE_TTL,
+            u32::from(CODE_ATTEMPTS),
+            now,
+        ) {
+            Ok(Some(held)) => held,
+            Ok(None) => return Err(refused(FailureReason::Locked)),
+            Err(_) => return Err(refused(FailureReason::Unavailable)),
+        };
+        let device = self.known(user, cred, p, now);
+        match self.admit_code(user, device, recovery, p, now) {
+            Ok(mut attempt) => {
+                attempt.ticket = Some(own);
+                attempt.tag = Some(tag);
+                Ok(attempt)
+            }
+            Err(r) => {
+                // A code the account's count refuses costs the ticket
+                // nothing.
+                self.limits.code_right(&own.0, own.1);
+                Err(r)
+            }
+        }
     }
 
     pub(crate) fn admit_code(
@@ -399,9 +578,10 @@ impl SignInLimits {
             Ok(CodeAdmission::Go(key, place)) => Ok(CodeTry {
                 limits: self,
                 held: Some((key, place)),
+                ticket: None,
+                tag: None,
                 user,
                 peer: p.peer,
-                now,
             }),
             Ok(CodeAdmission::Locked) => Err(refused(FailureReason::CodeStepLocked)),
             Err(_) => Err(refused(FailureReason::Unavailable)),
@@ -482,22 +662,34 @@ impl SignInLimits {
         })
     }
 
-    /// A first password (a new account) or a new one: every other known
-    /// browser and remembered address of the account is void from now on,
-    /// and the browser and address in `p` are known at once. Returns the
-    /// cookie for that browser.
+    /// A first password (a new account, `old` is `None`) or a new one, with
+    /// its new [`Credential`]: every other known browser and remembered
+    /// address of the account is void from now on, and the browser and
+    /// address in `p` are known at once. Returns the cookie for that
+    /// browser. Only a new version voids anything, so the version must
+    /// change with the password.
     ///
     /// # Errors
     ///
-    /// [`AuthError::Random`] for the cookie.
+    /// [`AuthError::InvalidInput`] for an empty version, or one the same as
+    /// `old`'s; [`AuthError::Random`] for the cookie.
     pub fn password_set(
         &self,
         user: UserId,
-        cred: &Credential<'_>,
+        old: Option<&Credential<'_>>,
+        new: &Credential<'_>,
         p: &Presented<'_>,
     ) -> Result<DeviceToken, AuthError> {
+        if new.is_empty() {
+            return Err(AuthError::InvalidInput("an empty password version"));
+        }
+        let tag = new.tag_with(&self.keys);
+        if old.is_some_and(|o| o.tag_with(&self.keys) == tag) {
+            return Err(AuthError::InvalidInput(
+                "the password version did not change with the password",
+            ));
+        }
         let now = self.clock.now();
-        let tag = cred.tag_with(&self.keys);
         self.limits.remember(&self.keys, user, tag, p.peer, now);
         device::issue(&self.keys, user, tag, now)
     }
@@ -527,7 +719,7 @@ pub struct Try<'a> {
     user: Option<UserId>,
     tag: Option<[u8; 8]>,
     peer: Option<IpAddr>,
-    now: UnixTime,
+    steps: Steps,
 }
 
 impl fmt::Debug for Try<'_> {
@@ -538,38 +730,46 @@ impl fmt::Debug for Try<'_> {
     }
 }
 
-impl<'a> Try<'a> {
-    /// The password was right and the person is in: the address is
-    /// remembered and the browser gets a known-browser cookie.
+impl Try<'_> {
+    /// The password was right. With [`Steps::Password`] the person is in:
+    /// the address is remembered and the browser gets a known-browser
+    /// cookie ([`Passed::In`]). With [`Steps::PasswordThenCode`] nothing is
+    /// remembered yet and there is no cookie, only a [`CodeTicket`] for the
+    /// code step ([`Passed::Code`]).
     ///
     /// # Errors
     ///
     /// [`AuthError::InvalidInput`] for a name without an account or without
-    /// a [`Credential`]; [`AuthError::Random`] for the cookie.
-    pub fn right(self) -> Result<DeviceToken, AuthError> {
-        self.password_right().done()
+    /// a [`Credential`]; [`AuthError::Random`] for the cookie or ticket.
+    pub fn right(mut self) -> Result<Passed, AuthError> {
+        self.passed();
+        let (Some(user), Some(tag)) = (self.user, self.tag) else {
+            return Err(AuthError::InvalidInput("an account and its credential"));
+        };
+        let l = self.limits;
+        let now = l.clock.now();
+        match self.steps {
+            Steps::Password => {
+                l.limits.remember(&l.keys, user, tag, self.peer, now);
+                device::issue(&l.keys, user, tag, now).map(Passed::In)
+            }
+            Steps::PasswordThenCode => {
+                device::ticket(&l.keys, user, tag, now).map(|t| Passed::Code(CodeTicket(t)))
+            }
+        }
     }
 
-    /// The password was right, and a second step (a code) follows: the
-    /// counts are settled now, the address and the cookie come with
-    /// [`SecondStep::done`].
-    pub fn password_right(mut self) -> SecondStep<'a> {
+    /// The counts of a right password, settled: the gate's own way, which
+    /// remembers and issues at the end of its sign-in itself.
+    pub(crate) fn passed(&mut self) {
         if let Some(t) = self.ticket.take() {
             self.limits.limits.succeeded(t);
-        }
-        SecondStep {
-            limits: self.limits,
-            user: self.user,
-            tag: self.tag,
-            peer: self.peer,
         }
     }
 
     /// The password was wrong.
     pub fn wrong(mut self) {
-        if let Some(t) = self.ticket.take() {
-            self.limits.limits.failed(t, self.now);
-        }
+        self.settle_wrong();
     }
 
     /// Nothing was judged (a store error), or a right password for an
@@ -579,50 +779,19 @@ impl<'a> Try<'a> {
             self.limits.limits.release(t);
         }
     }
-}
 
-impl Drop for Try<'_> {
-    fn drop(&mut self) {
+    fn settle_wrong(&mut self) {
         if let Some(t) = self.ticket.take() {
-            self.limits.limits.failed(t, self.now);
+            // The time of the answer, so a slow check doesn't look like a
+            // clock that stepped back.
+            self.limits.limits.failed(t, self.limits.clock.now());
         }
     }
 }
 
-/// A right password whose sign-in ends with a second step.
-#[must_use = "call done once the second step passed"]
-pub struct SecondStep<'a> {
-    limits: &'a SignInLimits,
-    user: Option<UserId>,
-    tag: Option<[u8; 8]>,
-    peer: Option<IpAddr>,
-}
-
-impl fmt::Debug for SecondStep<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SecondStep")
-            .field("user", &self.user)
-            .finish_non_exhaustive()
-    }
-}
-
-impl SecondStep<'_> {
-    /// Every step passed: the address is remembered and the browser gets a
-    /// known-browser cookie.
-    ///
-    /// # Errors
-    ///
-    /// [`AuthError::InvalidInput`] for a name without an account or without
-    /// a [`Credential`]; [`AuthError::Random`] for the cookie.
-    pub fn done(self) -> Result<DeviceToken, AuthError> {
-        let (Some(user), Some(tag)) = (self.user, self.tag) else {
-            return Err(AuthError::InvalidInput("an account and its credential"));
-        };
-        let now = self.limits.clock.now();
-        self.limits
-            .limits
-            .remember(&self.limits.keys, user, tag, self.peer, now);
-        device::issue(&self.limits.keys, user, tag, now)
+impl Drop for Try<'_> {
+    fn drop(&mut self) {
+        self.settle_wrong();
     }
 }
 
@@ -632,9 +801,12 @@ impl SecondStep<'_> {
 pub struct CodeTry<'a> {
     limits: &'a SignInLimits,
     held: Option<(ThrottleKey, Place)>,
+    /// The code ticket's own count (not for the gate's codes).
+    ticket: Option<(ThrottleKey, Place)>,
+    /// The password the ticket was for.
+    tag: Option<[u8; 8]>,
     user: UserId,
     peer: Option<IpAddr>,
-    now: UnixTime,
 }
 
 impl fmt::Debug for CodeTry<'_> {
@@ -646,11 +818,26 @@ impl fmt::Debug for CodeTry<'_> {
 }
 
 impl CodeTry<'_> {
-    /// The code was right.
-    pub fn right(mut self) {
-        if let Some((k, place)) = self.held.take() {
-            self.limits.limits.code_right(&k, place);
-        }
+    /// The code was right and the person is in: the address is remembered
+    /// and the browser gets a known-browser cookie.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::Random`] for the cookie.
+    pub fn right(mut self) -> Result<DeviceToken, AuthError> {
+        self.passed();
+        let Some(tag) = self.tag else {
+            return Err(AuthError::InvalidInput("a code ticket"));
+        };
+        let l = self.limits;
+        let now = l.clock.now();
+        l.limits.remember(&l.keys, self.user, tag, self.peer, now);
+        device::issue(&l.keys, self.user, tag, now)
+    }
+
+    /// The places of a right code go back: the gate's own way.
+    pub(crate) fn passed(&mut self) {
+        self.give_places_back();
     }
 
     /// The code was wrong. The account's third wrong code within an hour
@@ -659,30 +846,31 @@ impl CodeTry<'_> {
         self.settle_wrong();
     }
 
-    /// Nothing was judged (a store error): the place goes back.
+    /// Nothing was judged (a store error): the places go back.
     pub fn give_back(mut self) {
-        if let Some((k, place)) = self.held.take() {
+        self.give_places_back();
+    }
+
+    fn give_places_back(&mut self) {
+        for (k, place) in [self.held.take(), self.ticket.take()].into_iter().flatten() {
             self.limits.limits.code_right(&k, place);
         }
     }
 
     fn settle_wrong(&mut self) {
+        if let Some((k, place)) = self.ticket.take() {
+            self.limits.limits.settle(&k, place);
+        }
         if let Some((k, place)) = self.held.take() {
             let l = self.limits;
-            if l.limits.code_wrong(&l.keys, self.user, &k, place, self.now) {
+            let now = l.clock.now();
+            if l.limits.code_wrong(&l.keys, self.user, &k, place, now) {
                 let p = Presented::new();
                 let p = match self.peer {
                     Some(ip) => p.peer(ip),
                     None => p,
                 };
-                l.report(
-                    SignalKind::WrongCodes,
-                    80,
-                    &p,
-                    Some(self.user),
-                    None,
-                    self.now,
-                );
+                l.report(SignalKind::WrongCodes, 80, &p, Some(self.user), None, now);
             }
         }
     }

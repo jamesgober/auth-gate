@@ -124,8 +124,8 @@ pub use crate::{
     id::{Identifier, MAX_IDENTIFIER_LEN, SessionId, UserId},
     keys::{GateKeys, KeyRole, MIN_MASTER_LEN, TokenKeys},
     limits::{
-        CodeTry, ConfirmTry, Credential, Refused, SecondStep, SignInLimits, SignInLimitsBuilder,
-        Try,
+        CodeTicket, CodeTry, ConfirmTry, Credential, Passed, Refused, SignInLimits,
+        SignInLimitsBuilder, Steps, Try,
     },
     memory::{MemoryIdentities, MemorySessions},
     otp::{

@@ -881,7 +881,8 @@ impl AuthGate {
         }
         // The address and the cookie come with `complete`, once every step
         // passed.
-        let _ = attempt.password_right();
+        let mut attempt = attempt;
+        attempt.passed();
         let mut account = account;
         if self.hasher.needs_rehash(&hash) {
             // The new hash is the one the cookie and the remembered address
@@ -1040,7 +1041,8 @@ impl AuthGate {
         if !accepted {
             return wrong(self, attempt);
         }
-        attempt.right();
+        let mut attempt = attempt;
+        attempt.passed();
         SignIn::Verified(self.complete(&account, Some(now), p, now))
     }
 
@@ -1213,10 +1215,8 @@ impl AuthGate {
                 .end_all(user, EndReason::RevokedAll, now)
                 .map_err(AuthError::SessionsLeft)?;
         }
-        self.lim
-            .limits
-            .remember(&self.lim.keys, user, tag, p.peer, now);
-        device::issue(&self.lim.keys, user, tag, now)
+        // The same work as a program's own `password_set`.
+        self.lim.password_set(user, None, &Credential::tag(tag), p)
     }
 
     /// The known-browser cookie for somebody already signed in (the

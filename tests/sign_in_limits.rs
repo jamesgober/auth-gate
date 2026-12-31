@@ -27,6 +27,25 @@ fn limits_on(store: Arc<dyn ThrottleStore>, clock: Arc<ManualClock>) -> SignInLi
         .unwrap()
 }
 
+fn cookie(p: Passed) -> DeviceToken {
+    match p {
+        Passed::In(c) => c,
+        Passed::Code(_) => panic!("a code ticket, not a cookie"),
+    }
+}
+
+fn ticket(l: &SignInLimits, cred: &Credential<'_>, p: &Presented<'_>) -> CodeTicket {
+    match l
+        .check("a@x.io", Some(USER), Some(cred), Steps::PasswordThenCode, p)
+        .unwrap()
+        .right()
+        .unwrap()
+    {
+        Passed::Code(t) => t,
+        Passed::In(_) => panic!("a cookie before the code"),
+    }
+}
+
 fn limits() -> (SignInLimits, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(start()));
     (
@@ -44,7 +63,7 @@ const USER: UserId = UserId::from_u128(7);
 /// Wrong passwords from one place until it is refused; how many were taken.
 fn wrong_until_refused(l: &SignInLimits, p: &Presented<'_>, cred: &Credential<'_>) -> u32 {
     let mut n = 0;
-    while let Ok(t) = l.check("a@x.io", Some(USER), Some(cred), p) {
+    while let Ok(t) = l.check("a@x.io", Some(USER), Some(cred), Steps::Password, p) {
         t.wrong();
         n += 1;
         assert!(n < 100, "never refused");
@@ -60,16 +79,25 @@ fn five_wrong_passwords_pause_the_pair() {
     let here = from("198.51.100.7");
     assert_eq!(wrong_until_refused(&l, &here, &cred), 5);
     let r = l
-        .check("a@x.io", Some(USER), Some(&cred), &here)
+        .check("a@x.io", Some(USER), Some(&cred), Steps::Password, &here)
         .unwrap_err();
     assert_eq!(r.reason(), FailureReason::Throttled);
     assert_eq!(r.to_string(), FAILURE_MESSAGE);
     // Another address isn't held up.
-    let t = l.check("a@x.io", Some(USER), Some(&cred), &from("203.0.113.9"));
+    let t = l.check(
+        "a@x.io",
+        Some(USER),
+        Some(&cred),
+        Steps::Password,
+        &from("203.0.113.9"),
+    );
     assert!(t.is_ok());
     drop(t);
     clock.advance(Duration::from_secs(15 * 60));
-    assert!(l.check("a@x.io", Some(USER), Some(&cred), &here).is_ok());
+    assert!(
+        l.check("a@x.io", Some(USER), Some(&cred), Steps::Password, &here)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -79,9 +107,14 @@ fn a_dropped_try_counts_as_wrong() {
     let cred = Credential::from_version(&v);
     let here = from("198.51.100.7");
     for _ in 0..5 {
-        let _t = l.check("a@x.io", Some(USER), Some(&cred), &here).unwrap();
+        let _t = l
+            .check("a@x.io", Some(USER), Some(&cred), Steps::Password, &here)
+            .unwrap();
     }
-    assert!(l.check("a@x.io", Some(USER), Some(&cred), &here).is_err());
+    assert!(
+        l.check("a@x.io", Some(USER), Some(&cred), Steps::Password, &here)
+            .is_err()
+    );
 }
 
 #[test]
@@ -91,7 +124,7 @@ fn given_back_tries_cost_nothing() {
     let cred = Credential::from_version(&v);
     let here = from("198.51.100.7");
     for _ in 0..50 {
-        l.check("a@x.io", Some(USER), Some(&cred), &here)
+        l.check("a@x.io", Some(USER), Some(&cred), Steps::Password, &here)
             .unwrap()
             .give_back();
     }
@@ -103,7 +136,7 @@ fn names_without_an_account_are_counted_too() {
     let (l, _) = limits();
     let here = from("198.51.100.7");
     let mut n = 0;
-    while let Ok(t) = l.check("nobody@x.io", None, None, &here) {
+    while let Ok(t) = l.check("nobody@x.io", None, None, Steps::Password, &here) {
         t.wrong();
         n += 1;
         assert!(n < 100);
@@ -116,10 +149,13 @@ fn a_name_the_gate_would_not_take_is_refused_uncounted() {
     let (l, _) = limits();
     let here = from("198.51.100.7");
     for _ in 0..20 {
-        let r = l.check("", None, None, &here).unwrap_err();
+        let r = l.check("", None, None, Steps::Password, &here).unwrap_err();
         assert_eq!(r.reason(), FailureReason::InvalidInput);
     }
-    assert!(l.check("a@x.io", None, None, &here).is_ok());
+    assert!(
+        l.check("a@x.io", None, None, Steps::Password, &here)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -129,9 +165,10 @@ fn the_cookie_from_a_right_password_is_a_known_browser() {
     let cred = Credential::from_version(&v);
     let home = from("198.51.100.7");
     let cookie = l
-        .check("a@x.io", Some(USER), Some(&cred), &home)
+        .check("a@x.io", Some(USER), Some(&cred), Steps::Password, &home)
         .unwrap()
         .right()
+        .map(cookie)
         .unwrap();
     // A stranger pauses the pair at a café.
     let cafe = from("203.0.113.9");
@@ -140,11 +177,17 @@ fn the_cookie_from_a_right_password_is_a_known_browser() {
     let known = Presented::new()
         .peer("203.0.113.9".parse().unwrap())
         .device(Some(cookie.as_str().as_bytes()));
-    assert!(l.check("a@x.io", Some(USER), Some(&cred), &known).is_ok());
+    assert!(
+        l.check("a@x.io", Some(USER), Some(&cred), Steps::Password, &known)
+            .is_ok()
+    );
     // A new password voids the cookie.
     let v2 = 2u64.to_be_bytes();
     let cred2 = Credential::from_version(&v2);
-    assert!(l.check("a@x.io", Some(USER), Some(&cred2), &known).is_err());
+    assert!(
+        l.check("a@x.io", Some(USER), Some(&cred2), Steps::Password, &known)
+            .is_err()
+    );
 }
 
 #[test]
@@ -152,11 +195,23 @@ fn password_set_knows_this_browser_and_voids_the_others() {
     let (l, _) = limits();
     let v = 1u64.to_be_bytes();
     let old = l
-        .password_set(USER, &Credential::from_version(&v), &from("198.51.100.7"))
+        .password_set(
+            USER,
+            None,
+            &Credential::from_version(&v),
+            &from("198.51.100.7"),
+        )
         .unwrap();
     let v2 = 2u64.to_be_bytes();
     let cred2 = Credential::from_version(&v2);
-    let new = l.password_set(USER, &cred2, &from("198.51.100.7")).unwrap();
+    let new = l
+        .password_set(
+            USER,
+            Some(&Credential::from_version(&v)),
+            &cred2,
+            &from("198.51.100.7"),
+        )
+        .unwrap();
     let cafe = from("203.0.113.9");
     assert_eq!(wrong_until_refused(&l, &cafe, &cred2), 5);
     let new_text = new.as_str().to_owned();
@@ -167,8 +222,14 @@ fn password_set_knows_this_browser_and_voids_the_others() {
     let p_old = Presented::new()
         .peer("203.0.113.9".parse().unwrap())
         .device(Some(old_text.as_bytes()));
-    assert!(l.check("a@x.io", Some(USER), Some(&cred2), &p_new).is_ok());
-    assert!(l.check("a@x.io", Some(USER), Some(&cred2), &p_old).is_err());
+    assert!(
+        l.check("a@x.io", Some(USER), Some(&cred2), Steps::Password, &p_new)
+            .is_ok()
+    );
+    assert!(
+        l.check("a@x.io", Some(USER), Some(&cred2), Steps::Password, &p_old)
+            .is_err()
+    );
 }
 
 #[test]
@@ -215,13 +276,22 @@ fn a_session_gets_ten_wrong_confirmations() {
 fn ten_wrong_codes_lock_the_code_step() {
     let (l, _) = limits();
     let here = from("198.51.100.7");
+    let v = 1u64.to_be_bytes();
+    let cred = Credential::from_version(&v);
     for _ in 0..10 {
-        l.check_code(USER, false, None, &here).unwrap().wrong();
+        let t = ticket(&l, &cred, &here);
+        l.check_code(USER, t.as_str(), &cred, &here)
+            .unwrap()
+            .wrong();
     }
-    let r = l.check_code(USER, false, None, &here).unwrap_err();
+    let t = ticket(&l, &cred, &here);
+    let r = l.check_code(USER, t.as_str(), &cred, &here).unwrap_err();
     assert_eq!(r.reason(), FailureReason::CodeStepLocked);
     // Recovery codes have their own count.
-    assert!(l.check_code(USER, true, None, &here).is_ok());
+    assert!(
+        l.check_recovery_code(USER, t.as_str(), &cred, &here)
+            .is_ok()
+    );
 }
 
 macro_rules! forward {
@@ -344,9 +414,9 @@ fn the_gate_and_the_limits_do_the_same_store_work() {
         } else {
             (None, None)
         };
-        if let Ok(t) = l.check(name, u, c, &p) {
+        if let Ok(t) = l.check(name, u, c, Steps::Password, &p) {
             if *right {
-                t.right().unwrap();
+                let _ = t.right().unwrap();
             } else {
                 t.wrong();
             }

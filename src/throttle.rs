@@ -275,6 +275,8 @@ pub enum ThrottleKind {
     SessionConfirms,
     /// Password confirmations of one account, right or wrong (places).
     Confirms,
+    /// Wrong codes on one code ticket (places).
+    TicketCodes,
 }
 
 /// Which bounded map a key lives in, so keys that anybody can make up never
@@ -1720,8 +1722,10 @@ impl Limits {
                 },
             );
         }
+        // The account's known browsers share one count of their own,
+        // however many cookies there are.
         let k = match device {
-            Some(d) => key(keys, ThrottleKind::Codes, Pool::Codes, subject, &d.id),
+            Some(_) => key(keys, ThrottleKind::Codes, Pool::Codes, subject, b"known"),
             None => key(keys, ThrottleKind::Codes, Pool::Codes, subject, &[]),
         };
         if s.paused_until(&k, now)?.is_some() {
@@ -1777,6 +1781,27 @@ impl Limits {
             Pool::Codes,
             Some(Subject::Account(user)),
             session,
+        );
+        self.take_place(&k, window, limit, now)
+    }
+
+    /// A place for a code on the code ticket `id`, or `None` past `limit`
+    /// in `window`.
+    pub(crate) fn admit_ticket(
+        &self,
+        keys: &GateKeys,
+        user: UserId,
+        id: &[u8; 16],
+        window: Duration,
+        limit: u32,
+        now: UnixTime,
+    ) -> Result<Option<(ThrottleKey, Place)>, StoreError> {
+        let k = key(
+            keys,
+            ThrottleKind::TicketCodes,
+            Pool::Codes,
+            Some(Subject::Account(user)),
+            id,
         );
         self.take_place(&k, window, limit, now)
     }

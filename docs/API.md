@@ -14,7 +14,7 @@ Everything is re-exported at the crate root; `webauthn` holds the WebAuthn parse
 | `issue(Verified, Payload, &Presented) -> Result<Issued>` | start the session (ends the presented one) |
 | `sign_out`, `end_session`, `sign_out_everywhere`, `sessions_of` | ending sessions |
 | `create_account`, `hash_password`, `set_standing` | accounts |
-| `change_password(user, password, &Presented) -> Result<DeviceToken>` | after a proof of identity only (the old password, a reset email): ends every session and other known browser, remembers the address, and returns the cookie for this browser |
+| `change_password(user, password, &Presented) -> Result<DeviceToken>` | after a proof of identity only (the old password, a reset email): ends every session and other known browser, remembers the address, and returns the cookie for this browser; `AuthError::SessionsLeft` when the password changed but the sessions could not be ended |
 | `confirm_password(user, SessionId, password, &Presented) -> Result<DeviceToken, Failure>` | a signed-in person types the password once and the browser becomes known; counted like `check_totp` |
 | `enroll_totp`, `confirm_totp`, `remove_totp`, `new_recovery_codes` | second factors |
 | `check_totp(user, code, &Presented) -> Result<(), Failure>` | a fresh code from a signed-in account (before a dangerous action), on its own count (`STEP_UP_CHECKS` per `STEP_UP_PERIOD`) |
@@ -31,16 +31,32 @@ Everything is re-exported at the crate root; `webauthn` holds the WebAuthn parse
 | Item | Purpose |
 |---|---|
 | `PeerTrust` | `Unknown` (default: no limits by address) or `Real` |
-| `ThrottlePolicy` | `address`, `address_wide`, `pair`, `pair_wide`, `pause`, `pressure`, `pair_day`, `clean_every`, `dirty_every`, `slow_every`, `failed_after`, `remember_failure`, `remember_address`, `known_addresses`, `known_address`, `device`, `codes`, `codes_pause`, `recovery` |
+| `ThrottlePolicy` | `address`, `address_wide`, `pair`, `pair_wide`, `pause` (addresses), `pair_pause` (a pair, 15 minutes each time), `pressure`, `pair_day`, `clean_every`, `dirty_every`, `slow_every`, `failed_after`, `remember_failure`, `remember_address`, `known_addresses`, `known_address`, `device`, `codes`, `codes_pause`, `recovery` |
 | `Limit`, `Backoff` | failures in a window; a doubling pause |
 | `ThrottleStore` | `take`, `give_back`, `settle`, `draw`, `refund`, `pause`, `paused_until`, `remember`, `remembers`, `mark`, `marked`, `clear`, `purge`, `crowded`, each atomic per key; keep pools apart, never push out a running count for something a stranger can create, and give each call a short timeout |
 | `ThrottleKey`, `ThrottleKind`, `Pool`, `Place`, `Take` | what a store counts: keyed digests in six bounded pools |
 | `MemoryThrottle` | the in-memory store (`new`, `with_caps`, `cap`, `len`); `THROTTLE_ENTRY_BYTES` |
 | `DeviceToken`, `DEVICE_TTL` | the known-browser cookie |
 
+## Checking passwords yourself
+
+| Item | Purpose |
+|---|---|
+| `SignInLimits::builder(GateKeys) -> SignInLimitsBuilder` | `throttle_policy`, `throttle_store`, `peer_trust`, `signals`, `clock`, `session_life`, `build` |
+| `Credential::from_version(&[u8])` | the program's value for the account's current password; a new one with every new password |
+| `check(name, Option<UserId>, Option<&Credential>, Steps, &Presented) -> Result<Try, Refused>` | before a password check; `Steps::Password` or `Steps::PasswordThenCode` |
+| `Try` | `right() -> Result<Passed>` (`Passed::In(DeviceToken)` or `Passed::Code(CodeTicket)`), `wrong`, `give_back`; dropped, it counts as wrong |
+| `CodeTicket` | a right password waiting for its code: `as_str`, kept with the sign-in for `CHALLENGE_TTL` |
+| `check_code(user, ticket, &Credential, &Presented) -> Result<CodeTry, Refused>` | an authenticator code; `check_recovery_code` for a recovery code; `CODE_ATTEMPTS` wrong ones a ticket |
+| `CodeTry` | `right() -> Result<DeviceToken>`, `wrong`, `give_back` |
+| `check_confirm(user, SessionId, &Presented) -> Result<ConfirmTry, Refused>` | a password asked again in a session; `ConfirmTry::right(&Credential)`, `wrong`, `give_back` |
+| `password_set(user, Option<&Credential> old, &Credential new, &Presented) -> Result<DeviceToken>` | a first or new password: voids the other browsers; refuses an empty or unchanged version |
+| `forget`, `purge`, `throttle_policy` | as on the gate |
+| `Refused` | `reason()`: `Throttled`, `Locked`, `CodeStepLocked`, `InvalidInput`, `Unavailable` |
+
 ## Stores
 
-`IdentityStore` (`lookup`, `account_by_identifier` (one read; adapters must not do two), `account`, `standing`, `create`, `set_standing`, `set_password`, `set_roles`, `record_failure`, `record_unknown_failure`, `lock_until`, `clear_failures` (no longer called since 0.6; going in 0.7), `set_totp`, `advance_totp`, `set_recovery_codes`, `use_recovery_code`, `add_passkey`, `passkey`, `passkeys`, `advance_sign_count`, `remove_passkey`) and `SessionStore` (`find`, `insert`, `update`, `end`, `end_all`, `sessions_of`, `use_once`, `purge`); `MemoryIdentities` and `MemorySessions` implement them.
+`IdentityStore` (`lookup`, `account_by_identifier` (one read; adapters must not do two), `account`, `standing`, `create`, `set_standing`, `set_password`, `set_roles`, `record_failure`, `record_unknown_failure`, `lock_until`, `clear_failures` (no longer called since 0.6; going in 0.7), `set_totp`, `advance_totp`, `set_recovery_codes`, `use_recovery_code`, `has_recovery_code` (lets a mistyped recovery code be typed again on the same prompt), `add_passkey`, `passkey`, `passkeys`, `advance_sign_count`, `remove_passkey`) and `SessionStore` (`find`, `insert`, `update`, `end`, `end_all`, `sessions_of`, `use_once`, `purge`); `MemoryIdentities` and `MemorySessions` implement them.
 
 ## Types
 
