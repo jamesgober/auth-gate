@@ -896,3 +896,92 @@ fn a_signed_in_person_confirms_the_password_and_the_browser_is_known() {
     }
     assert_eq!(refused, Some(FailureReason::Locked));
 }
+
+/// Sessions that fail every second `use_once` while armed: in
+/// `second_factor` that is the call that consumes the challenge, after the
+/// code's place is taken and the code was found right.
+struct Flaky {
+    inner: MemorySessions,
+    armed: std::sync::atomic::AtomicBool,
+    calls: AtomicU32,
+}
+
+impl SessionStore for Flaky {
+    fn find(&self, d: &TokenDigest) -> Result<Found, StoreError> {
+        self.inner.find(d)
+    }
+    fn insert(&self, d: TokenDigest, r: SessionRecord) -> Result<(), StoreError> {
+        self.inner.insert(d, r)
+    }
+    fn update(&self, d: &TokenDigest, r: &SessionRecord) -> Result<bool, StoreError> {
+        self.inner.update(d, r)
+    }
+    fn end(
+        &self,
+        d: &TokenDigest,
+        r: EndReason,
+        at: UnixTime,
+    ) -> Result<Option<SessionRecord>, StoreError> {
+        self.inner.end(d, r, at)
+    }
+    fn end_all(&self, u: UserId, r: EndReason, at: UnixTime) -> Result<u32, StoreError> {
+        self.inner.end_all(u, r, at)
+    }
+    fn sessions_of(&self, u: UserId) -> Result<Vec<SessionInfo>, StoreError> {
+        self.inner.sessions_of(u)
+    }
+    fn use_once(&self, key: [u8; 32], until: UnixTime, now: UnixTime) -> Result<bool, StoreError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.armed.load(Ordering::SeqCst) && n % 2 == 1 {
+            return Err(StoreError::Unavailable);
+        }
+        self.inner.use_once(key, until, now)
+    }
+}
+
+#[test]
+fn a_store_error_after_a_right_code_gives_its_place_back() {
+    let clock = Arc::new(ManualClock::new(UnixTime::from_secs(1_700_000_000)));
+    let sessions = Arc::new(Flaky {
+        inner: MemorySessions::new(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+        calls: AtomicU32::new(0),
+    });
+    let gate = AuthGate::builder(GateKeys::derive(&[11; 32]).unwrap())
+        .password_policy(PasswordPolicy::insecure_for_tests())
+        .clock(clock.clone())
+        .sessions(sessions.clone())
+        .peer_trust(PeerTrust::Real)
+        .build()
+        .unwrap();
+    let user = gate
+        .create_account("a@x.io", PW, Standing::Active, &[])
+        .unwrap();
+    let secret = gate.enroll_totp(user).unwrap();
+    gate.confirm_totp(user, &totp_now(&secret, clock.now()).unwrap())
+        .unwrap();
+    clock.advance(Duration::from_secs(31));
+    let here = from("198.51.100.1");
+    let limit = gate.throttle_policy().codes.failures;
+    // More right codes than the limit, each hitting the store error.
+    for i in 0..limit + 2 {
+        let SignIn::NeedsSecondFactor(c) = gate.sign_in("a@x.io", PW, &here) else {
+            panic!()
+        };
+        sessions.calls.store(0, Ordering::SeqCst);
+        sessions.armed.store(true, Ordering::SeqCst);
+        let code = totp_now(&secret, clock.now()).unwrap();
+        let out = reason(gate.second_factor(&c.to_text(), &code, &here));
+        sessions.armed.store(false, Ordering::SeqCst);
+        assert_eq!(out, Some(FailureReason::Unavailable), "try {i}");
+    }
+    // Nothing was judged, so nothing was used up.
+    let SignIn::NeedsSecondFactor(c) = gate.sign_in("a@x.io", PW, &here) else {
+        panic!()
+    };
+    let code = totp_now(&secret, clock.now()).unwrap();
+    assert!(matches!(
+        gate.second_factor(&c.to_text(), &code, &here),
+        SignIn::Verified(_)
+    ));
+}

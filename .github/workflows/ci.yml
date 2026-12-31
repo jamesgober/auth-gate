@@ -85,7 +85,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: A day of guessing
-        run: cargo test --release --test limits_day --test limits_memory -- --nocapture
+        run: cargo test --release --test limits_day --test limits_day_more --test limits_memory -- --nocapture
 
   security:
     name: Security (audit + deny)

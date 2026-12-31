@@ -208,21 +208,21 @@ fn best(n: u32, ip: fn(u32) -> IpAddr) -> u32 {
 }
 
 /// The owner on a new browser at a new address, trying once a minute,
-/// while `n` addresses press (an hour in already). `typo`: the first
+/// while `n` addresses press, from `start` seconds into the attack. `typo`: the first
 /// checked try is a wrong password. Minutes, or None for all day.
-fn owner_waits(n: u32, typo: bool) -> Option<u64> {
+fn owner_waits(n: u32, typo: bool, start: u64) -> Option<u64> {
     let s = sim(PeerTrust::Real);
     let mut a = Attacker::new(n, v4, Play::Press, false);
     let owner = Presented::new().peer("198.51.100.9".parse().unwrap());
     let mut typed = !typo;
-    for t in 0..DAY + 3_600 {
+    for t in 0..DAY + start {
         a.second(&s, t);
-        if t >= 3_600 && t % 60 == 0 {
+        if t >= start && t % 60 == 0 {
             if !typed {
                 typed =
                     s.why("o@x.io", "correct hoarse", &owner) == Some(FailureReason::WrongPassword);
             } else if s.why("o@x.io", PW, &owner).is_none() {
-                return Some((t - 3_600) / 60);
+                return Some((t - start) / 60);
             }
         }
         s.tick();
@@ -315,14 +315,16 @@ fn guesses_against_one_account_in_a_day() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow in debug builds: run with --release")]
 fn how_long_the_owner_waits_on_a_new_browser() {
-    println!("| Attacking addresses | First try right | One typo first |");
-    println!("|---|---|---|");
+    println!("| Attacking addresses | Attack | First try right | One typo first |");
+    println!("|---|---|---|---|");
     let show = |w: Option<u64>| w.map_or("all day".to_owned(), |m| format!("{m} min"));
     let mut rows = Vec::new();
     for n in [1u32, 5, 10, 100, 1_000] {
-        let (right, typo) = (owner_waits(n, false), owner_waits(n, true));
-        println!("| {n} | {} | {} |", show(right), show(typo));
-        rows.push((n, right, typo));
+        for (start, when) in [(60, "a minute old"), (3_600, "an hour old")] {
+            let (right, typo) = (owner_waits(n, false, start), owner_waits(n, true, start));
+            println!("| {n} | {when} | {} | {} |", show(right), show(typo));
+            rows.push((n, right, typo));
+        }
     }
     for (n, right, typo) in &rows {
         if *n <= 10 {
