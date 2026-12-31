@@ -27,6 +27,10 @@ fn world_with(session: SessionPolicy, keys: GateKeys) -> World {
         .sessions(sessions.clone())
         .build()
         .unwrap();
+    // Built without a trusted address: the program is told once, at start.
+    assert_eq!(gate.peer_trust(), PeerTrust::Unknown);
+    assert_eq!(signals.kinds(), [SignalKind::AddressesNotTrusted]);
+    signals.clear();
     World {
         gate,
         clock,
@@ -260,61 +264,59 @@ fn uniform_failures() {
 }
 
 #[test]
-fn lockout_does_not_end_the_real_users_session() {
+fn wrong_passwords_never_lock_the_owner_out() {
     let w = world();
     let user = w
         .gate
         .create_account("a@x.io", PW, Standing::Active, &[])
         .unwrap();
-    let (_, token) = signed_in(&w, "a@x.io");
-    for _ in 0..10 {
-        let _ = w.gate.sign_in("a@x.io", "attacker guess", &client());
-    }
-    assert!(w.signals.kinds().contains(&SignalKind::AccountLocked));
-    let SignIn::Failed(f) = w.gate.sign_in("a@x.io", PW, &client()) else {
+    // The owner signs in once, and the browser keeps its cookie.
+    let SignIn::Verified(v) = w.gate.sign_in("a@x.io", PW, &client()) else {
         panic!()
     };
-    assert_eq!(f.reason(), FailureReason::Locked);
-    assert!(
-        matches!(auth(&w, &token), Authentication::Member(_)),
-        "still signed in"
-    );
-    // The lock lifts by itself.
-    w.clock.advance(Duration::from_secs(16 * 60));
-    let _ = auth(&w, &token);
+    let cookie = w.gate.device_token(&v).unwrap();
+    let token = w.gate.issue(v, Payload::EMPTY, &client()).unwrap().token;
+    let token = token.as_str().to_owned();
+    // A stranger types wrong passwords, a hundred of them.
+    for _ in 0..100 {
+        let _ = w.gate.sign_in("a@x.io", "attacker guess", &client());
+    }
+    assert!(w.signals.kinds().contains(&SignalKind::NameUnderPressure));
+    assert!(!w.signals.kinds().contains(&SignalKind::AccountLocked));
+    // Still signed in.
+    assert!(matches!(auth(&w, &token), Authentication::Member(_)));
+    // The owner's browser signs in right away.
+    let known = client().device(Some(cookie.as_str().as_bytes()));
+    assert!(matches!(
+        w.gate.sign_in("a@x.io", PW, &known),
+        SignIn::Verified(_)
+    ));
+    // A new browser waits for the name's ration, then gets in.
+    w.clock.advance(Duration::from_secs(31));
     assert!(matches!(
         w.gate.sign_in("a@x.io", PW, &client()),
         SignIn::Verified(_)
     ));
-    // The lock sits beside the standing and never replaced it.
     let account = w.gate.identities().account(user).unwrap().unwrap();
     assert_eq!(account.standing, Standing::Active);
-    assert_eq!(
-        account.locked_until,
-        Some(UnixTime::from_secs(1_700_000_000) + Duration::from_secs(15 * 60))
-    );
+    assert_eq!(account.locked_until, None);
 }
 
 #[test]
-fn lockout_never_erases_a_standing() {
+fn the_limits_never_touch_a_standing() {
     let w = world();
     let pending = w
         .gate
         .create_account("p@x.io", PW, Standing::PendingVerification, &[])
         .unwrap();
-    for _ in 0..12 {
+    for _ in 0..30 {
         let _ = w.gate.sign_in("p@x.io", "attacker guess", &client());
     }
     assert_eq!(
         w.gate.identities().standing(pending).unwrap(),
         Some(Standing::PendingVerification),
-        "a lock never replaces the standing (it would lift to active)"
     );
     assert!(w.signals.kinds().contains(&SignalKind::SignInFailed));
-    assert!(
-        w.signals.kinds().contains(&SignalKind::AccountLocked),
-        "pending accounts are locked too"
-    );
 }
 
 #[test]
@@ -713,9 +715,9 @@ fn passkeys() {
         FailureReason::Passkey(PasskeyError::UnknownCredential)
     );
 
-    // Failed passwords lock the account; the passkey still signs in, since
-    // it can't be guessed.
-    for _ in 0..LockoutPolicy::default().failures {
+    // Failed passwords put the name under pressure and ration password
+    // checks; the passkey still signs in, since it can't be guessed.
+    for _ in 0..30 {
         let _ = w.gate.sign_in("a@x.io", "not the password", &client());
     }
     assert!(matches!(
@@ -754,7 +756,7 @@ fn change_password_ends_sessions() {
         .unwrap();
     let (_, token) = signed_in(&w, "a@x.io");
     w.gate
-        .change_password(user, "another long password")
+        .change_password(user, "another long password", &Presented::new())
         .unwrap();
     assert!(matches!(auth(&w, &token), Authentication::Guest(_)));
     assert!(matches!(

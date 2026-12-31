@@ -7,10 +7,12 @@
 </h1>
 
 <div align="center">
-    <a href="https://crates.io/crates/auth-gate"><img alt="Crates.io" src="https://img.shields.io/crates/v/auth-gate"></a>
-    <a href="https://docs.rs/auth-gate"><img alt="docs.rs" src="https://img.shields.io/docsrs/auth-gate"></a>
-    <a href="https://github.com/jamesgober/auth-gate/actions"><img alt="CI" src="https://github.com/jamesgober/auth-gate/actions/workflows/ci.yml/badge.svg"></a>
+    <a href="https://crates.io/crates/auth-gate"><img src="https://img.shields.io/crates/v/auth-gate.svg" alt="Crates.io"></a>
+    <a href="https://crates.io/crates/auth-gate" alt="Download"><img alt="Crates.io Downloads" src="https://img.shields.io/crates/d/auth-gate?color=%230099ff"></a>
+    <a href="https://docs.rs/auth-gate"><img src="https://docs.rs/auth-gate/badge.svg" alt="Documentation"></a>
+    <a href="https://github.com/jamesgober/auth-gate/actions"><img alt="GitHub CI" src="https://github.com/jamesgober/auth-gate/actions/workflows/ci.yml/badge.svg"></a>
     <a href="https://github.com/rust-lang/rfcs/blob/master/text/2495-min-rust-version.md"><img alt="MSRV" src="https://img.shields.io/badge/MSRV-1.85%2B-blue"></a>
+    <a href="#license"><img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg" alt="License"></a>
 </div>
 
 <br>
@@ -28,7 +30,7 @@
         <strong>MSRV is 1.85+</strong> (Rust 2024 edition). <code>#![forbid(unsafe_code)]</code>.
     </p>
     <blockquote>
-        <strong>Status: <code>0.5.4</code>, pre-release.</strong> Published on crates.io. The API may still change before 1.0.
+        <strong>Status: <code>0.6.0</code>, pre-release.</strong> Published on crates.io. The API may still change before 1.0.
     </blockquote>
 </div>
 
@@ -39,12 +41,12 @@
 
 ```toml
 [dependencies]
-auth-gate = "0.5"
+auth-gate = "0.6"
 ```
 
 On Windows without NASM, set `AWS_LC_SYS_PREBUILT_NASM=1` or enable the `prebuilt-nasm` feature (crypt-io's OTP and signature checks use AWS-LC).
 
-## Usage
+## Quick Start
 
 ```rust
 use auth_gate::{Authentication, AuthGate, GateKeys, Payload, Presented, SignIn, Standing};
@@ -71,6 +73,89 @@ match gate.authenticate(&client.token(cookie_value)) {
 }
 ```
 
+## Sign-in limits
+
+Guessing stays expensive, and nobody can lock you out of your own account by typing wrong passwords for it. There is no automatic account lock. A browser that signed in to the account before, and a passkey, always get in. On a new browser you may have to wait while somebody is guessing; the tables below say how long.
+
+- **One address and one name:** 5 failures in 15 minutes pause that pair for 15 minutes, doubling up to a day while it goes on. After 20 failures in a day the pair gets one check every 15 minutes instead of being refused. IPv6 counts by /64, and by /48 with 20.
+- **One address across every name:** 50 failures in 15 minutes pause the address (200 for an IPv6 /48). A right password from it gives back its own place, never the others'.
+- **The name alone:** after 20 failures in 15 minutes its checks are rationed, never locked. Addresses with fewer than three failures on the name get one check every 30 seconds; the rest share one every 2 minutes. An address the account signed in from before has an allowance of its own of 5 failures in 15 minutes (see Known addresses).
+- **A known browser** (one that signed in to the account before) skips all of that, with an allowance of its own of 5 failures. It shows this with a signed cookie from `device_token`. Past the allowance it signs in the normal way.
+- **Codes at sign-in:** 10 wrong codes in an hour lock the code step for an hour, doubling up to a day, per account. A known browser has its own count. Recovery codes have their own limit of 1,000 an hour, and passkeys still work. A mistyped recovery code ends that prompt: sign in again and type it once more. Whoever got there knew the password: `SignalKind::WrongCodes` and `SignalKind::CodeStepLocked` should tell the owner to change it.
+- Every refusal shows the same message, right password or not: "That didn't work. If you're sure, wait a minute or use a browser you've signed in with before."
+
+```rust
+use auth_gate::{AuthGate, PeerTrust, Presented, SignIn};
+
+let gate = AuthGate::builder(keys)
+    .peer_trust(PeerTrust::Real)          // only if peer_ip is the client's own address
+    .throttle_store(shared_store)         // more than one node: one shared store
+    .build()?;
+
+let client = Presented::new().peer(peer_ip).device(known_browser_cookie);
+if let SignIn::Verified(proof) = gate.sign_in(name, password, &client) {
+    let cookie = gate.device_token(&proof)?; // keep it for a year (DEVICE_TTL)
+    let issued = gate.issue(proof, Payload::EMPTY, &client)?;
+}
+```
+
+`change_password` and `confirm_password` also return a known-browser cookie, so the browser that changed the password, or that confirmed it once while signed in, stays known. A password change voids every other one. Call `change_password` only after a proof of identity (the old password, or the link from a reset email), never from a bare session. Ask for the password again with `confirm_password` only in a session you'd otherwise trust, and only for a session id you checked is real: it gives that session a cookie.
+
+**Say whether the address is real.** The default is `PeerTrust::Unknown`: the limits by address are off, because behind a proxy everybody has the proxy's address. With `PeerTrust::Unknown` there's only one bucket, so one stranger takes every place from an owner on a new browser, and a name gets about 2,900 checked guesses a day. A browser that signed in before and a passkey still get in, and no address is remembered. The gate reports `SignalKind::AddressesNotTrusted` once when it is built, and `peer_trust()` says how it runs. With `PeerTrust::Real` and nearly every request from one address, it reports `SignalKind::AddressShared`, and an address it can't use (none, `0.0.0.0`, loopback) reports `AddressesNotTrusted` once: check the proxy settings. Say `Real` behind a proxy by mistake and one stranger with 50 wrong passwords pauses the proxy's address, and with it every new browser on the site. If the address comes from a header your proxy sets, the proxy must overwrite that header: a client can send it too, and would then pick its own address.
+
+Checked guesses against one account in a day, with the defaults and an attacker who knows the rules and paces itself (from `tests/limits_day.rs` and `tests/limits_day_more.rs`, on a simulated clock; the worse figure of the two):
+
+| Addresses | Checked guesses a day |
+|---|---|
+| 1 | 112 |
+| 4 | 172 |
+| 10 | 291 |
+| 100 | about 2,000 |
+| 1,000 or more | about 3,700 (the most an account gets) |
+| one IPv6 /48, any number of /64s | 1,920 |
+| `PeerTrust::Unknown`, any number | 2,900 |
+
+How long the owner waits on a new browser at a new address, trying once a minute while the attack runs. One typo first adds about a minute.
+
+| Attacking addresses | Attack just starting | An hour into the attack |
+|---|---|---|
+| 1 to 4 | no wait | no wait |
+| 10 | 8 minutes | no wait |
+| 100 | about 2.5 hours | about 85 minutes |
+| 1,000 | all day | all day |
+
+One attacker behind the owner's own address (the same home, office or mobile network) gets about 500 checked guesses a day. On a new browser there, the owner can be held out for as long as the attack goes on, and at an address the account signed in from before as well: the gate can't tell the two apart. The ways in are a browser that signed in before, a passkey, or another connection, such as a phone's mobile data.
+
+### Known addresses
+
+After a complete sign-in, every factor passed, the gate remembers the address for the account: its IPv4 /24 or IPv6 /48, so the same home or office still counts when the last part changes. It keeps the last 5, each for 90 days, and a password change keeps only the address it came from. Under pressure a remembered address has 5 failures in 15 minutes of its own, then waits with the others, because a mobile network or an office puts strangers behind the same address. Nothing is remembered with `PeerTrust::Unknown`.
+
+They are personal data, and so is the known-browser cookie: it names the account in readable form and stays for a year, after sign-out too, so a shared computer keeps it. The store keeps only keyed digests, never the address. Call `forget_known_addresses(user)` when you delete an account.
+
+The limits don't make a refused sign-in cheap: each still costs a full Argon2id check, so that a refusal looks like any other failure. A flood of sign-ins is a CPU problem; put a rate limit in front of the login page. A shared `ThrottleStore` gets about 10 calls per sign-in, one after another, so give each a short timeout. `CodeStepLocked` can also come from the owner's own typos: the mail it sends should say "if this wasn't you".
+
+## A passkey before a dangerous action
+
+Instead of typing a code, the signed-in person confirms one action with Windows Hello, Touch ID or a phone:
+
+```rust
+use auth_gate::{Assertion, PASSKEY_ALGORITHMS};
+
+// The page that asks names the action: the passkey prompt never does.
+let challenge = gate.action_challenge(member.user(), member.session_id(), "delete project 42")?;
+// navigator.credentials.get({ publicKey: { challenge, userVerification: "required" } }), then:
+gate.check_passkey(member.user(), member.session_id(), "delete project 42", &rp, Assertion {
+    credential, client_data_json, authenticator_data, signature,
+}, &client)?;
+```
+
+- The challenge works once, for a minute, and only for that account, session and action text.
+- The person must be verified (a PIN, a face, a fingerprint), not just touch the key, and the passkey must be the account's own. Its signature counter must move forward, except that a passkey that always reports 0 is accepted: synced passkeys keep no counter. An own `IdentityStore` must accept 0 after 0 in `advance_sign_count`.
+- Each account gets 10 checks per 15 minutes, a count of their own, apart from sign-in and from `check_totp`. It never locks the account.
+- At registration, put `PASSKEY_ALGORITHMS` in `pubKeyCredParams`, so the browser only offers keys the gate accepts.
+
+**A passkey doesn't make the password sign-in any stronger.** An account with a passkey but no authenticator app still signs in with the password alone, and no recovery code is asked for: recovery codes only come into it when the account has an app. Signing in with the passkey is the strong way in; the password next to it stays as strong as the password. For an account that must always take two steps, add an authenticator app as well.
+
 ## What it stops
 
 | Threat | Defence |
@@ -79,10 +164,13 @@ match gate.authenticate(&client.token(cookie_value)) {
 | a stolen session table | only keyed digests are stored |
 | a replayed stolen cookie | ended sessions leave tombstones: a stale tab and a replay from another client are told apart |
 | session fixation | every sign-in issues a new token and ends the one presented |
-| account enumeration | one message, the same Argon2id work, and the same store work (one read, one write) for every failure |
-| password and code guessing | password failures and wrong second-factor codes counted together per account, never reset until the whole sign-in passes; at most 3 codes per prompt; a timed lock kept beside the standing (it never replaces a ban or a suspension) that leaves signed-in sessions alone |
+| account enumeration | one message, the same Argon2id work, and the same store work for every failure, names with and without an account alike |
+| password guessing | limits by address and name, by address, and a ration for the name that never locks (see Sign-in limits); signed-in sessions are never touched |
+| locking a person out | no automatic lock: known browsers have their own allowance, passkeys are never limited, addresses the account signed in from have an allowance of their own, and addresses that haven't failed go first |
+| code guessing | at most 3 codes per prompt; 10 wrong codes an hour lock the code step, doubling, while recovery codes (1,000 an hour) and passkeys still work |
 | replayed codes and challenges | each TOTP step, recovery code, and challenge works once, across nodes sharing a store |
 | cloned passkeys | the signature counter must increase |
+| a dangerous action from a hijacked session | a passkey proof bound to the session and the action, with the person verified, once and for a minute |
 | bans and suspensions | a ban ends every session at once; a standing re-read every few minutes and when a timed standing lifts |
 
 ## Documentation

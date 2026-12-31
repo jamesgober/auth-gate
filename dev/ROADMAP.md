@@ -11,8 +11,8 @@
 | 0.5.2 | done | CSRF signals split into forged, stale, and other |
 | 0.5.3 | done | `check_totp`: a fresh authenticator code from a signed-in account, counted like a sign-in |
 | 0.5.4 | done | passkeys and the step-up check no longer wait out a sign-in lock; `check_totp` gets its own count |
-| 0.6.0 | next | single-use tokens (email verification, reset, sign-in links) through the stores; API keys (prefixed, keyed digest, scopes); an optional `IdentityStore::verify_password` hook for stores that keep hashes inside the database; ending one session by its public id (devices page) |
-| 0.7.0 | | rolling tokens with a grace window (theft detection); sudo mode (a short elevated window after a fresh factor); revocation epochs on the security bridge for multi-node stores |
+| 0.6.0 | next | sign-in limits by address and name, by address, and a ration for the name that never locks, in place of the account lock; known-browser cookies; a code-step lock with its own count; `ThrottleStore` and `MemoryThrottle`; a passkey as proof for one dangerous action (`action_challenge`, `check_passkey`); `PASSKEY_ALGORITHMS` |
+| 0.7.0 | | single-use tokens (email verification, reset, sign-in links) through the stores; API keys (prefixed, keyed digest, scopes); an optional `IdentityStore::verify_password` hook for stores that keep hashes inside the database; ending one session by its public id (devices page); the old lock methods leave `IdentityStore`; rolling tokens with a grace window (theft detection); sudo mode (a short elevated window after a fresh factor); revocation epochs on the security bridge for multi-node stores |
 | 0.8.0 | | store adapters in their own crates: the embedded document database first, then the content database's auth engine |
 | 0.9.x | | polish and freeze; performance tuning of the request path (measured 0.74 us signed-in, see docs/PERFORMANCE.md): binding hash cached per connection, digest folded into the tag, record by reference |
 | 1.0.0 | maintainer's call | after real use end to end and an adversarial review |

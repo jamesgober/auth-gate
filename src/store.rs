@@ -322,8 +322,15 @@ pub trait IdentityStore: Send + Sync {
 
     /// Store a passkey's new signature counter if it is greater than the
     /// stored one, atomically. Returns `false` if it is not (a cloned
-    /// authenticator), unless both are zero (authenticators that keep no
-    /// counter).
+    /// authenticator), unless both are zero: then return `true`. Synced
+    /// passkeys (in a phone's or a browser's password manager) and some
+    /// platform authenticators always report 0 because they keep no
+    /// counter, and a store that refuses 0 after 0 shuts them out of sign-in
+    /// and of every action proof.
+    ///
+    /// Two sign-ins with the same passkey can arrive at once: compare and
+    /// store in one step (a conditional update, a compare-and-swap), so that
+    /// of two equal counts only one is accepted.
     ///
     /// # Errors
     ///

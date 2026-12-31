@@ -7,8 +7,8 @@ line only.
 
 | Version | Supported |
 |---------|-----------|
-| `0.3.x` | yes (current) |
-| `< 0.3` | no |
+| `0.6.x` | yes (current) |
+| `< 0.6` | no |
 
 ## Reporting a Vulnerability
 

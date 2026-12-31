@@ -59,9 +59,15 @@
 //!
 //! - **Passwords:** Argon2id through crypt-io, peppered with a key the
 //!   store never sees. Unknown accounts, wrong passwords, and blocked
-//!   accounts fail with the same message after the same work. Repeated
-//!   failures lock the account for a while; signed-in sessions keep
-//!   working, so an attacker cannot sign the real user out.
+//!   accounts fail with the same message after the same work.
+//! - **Sign-in limits:** by address and name together, by address across
+//!   every name, and by the name alone, which never locks: past its
+//!   failures, its checks are rationed, and addresses that haven't failed
+//!   there go first. A browser that signed in before has its own allowance
+//!   (a signed cookie). Nobody can shut a person out by typing wrong
+//!   passwords for them. Say whether the client address is real with
+//!   [`PeerTrust`]; without it the limits by address are off. See
+//!   [`ThrottlePolicy`].
 //! - **Second factor:** TOTP (RFC 6238) and recovery codes, each usable
 //!   once; HOTP checks are available too.
 //! - **Passkeys:** WebAuthn registration and assertion, with ES256,
@@ -84,6 +90,7 @@
 
 mod challenge;
 mod codec;
+mod device;
 mod error;
 mod gate;
 mod id;
@@ -98,17 +105,20 @@ mod signal;
 mod standing;
 mod store;
 mod sync;
+mod throttle;
 mod time;
 mod token;
 pub mod webauthn;
 
 pub use crate::{
     challenge::Challenge,
+    device::{DEVICE_TTL, DeviceToken},
     error::{AuthError, StoreError},
     gate::{
-        AuthGate, AuthGateBuilder, Authentication, CHALLENGE_TTL, CODE_ATTEMPTS, ClientChange,
-        FAILURE_MESSAGE, Failure, FailureReason, Guest, Issued, LockoutPolicy, Member, Presented,
-        Refusal, STEP_UP_CHECKS, STEP_UP_PERIOD, SessionPolicy, SignIn, Verified,
+        ACTION_PROOF_CHECKS, ACTION_PROOF_TTL, AuthGate, AuthGateBuilder, Authentication,
+        CHALLENGE_TTL, CODE_ATTEMPTS, ClientChange, FAILURE_MESSAGE, Failure, FailureReason, Guest,
+        Issued, Member, Presented, Refusal, STEP_UP_CHECKS, STEP_UP_PERIOD, SessionPolicy, SignIn,
+        Verified,
     },
     id::{Identifier, MAX_IDENTIFIER_LEN, SessionId, UserId},
     keys::{GateKeys, KeyRole, MIN_MASTER_LEN, TokenKeys},
@@ -117,7 +127,7 @@ pub use crate::{
         RECOVERY_CODES, RecoveryDigest, TOTP_DIGITS, TOTP_SECRET_LEN, TOTP_WINDOW, TotpSecret,
         hotp_check, totp_now,
     },
-    passkey::{Passkey, PasskeyError, RelyingParty},
+    passkey::{Assertion, PASSKEY_ALGORITHMS, Passkey, PasskeyError, RelyingParty},
     password::{MAX_PASSWORD_LEN, PasswordHash, PasswordPolicy},
     record::{Bindings, EndReason, MAX_PAYLOAD, Payload, SessionInfo, SessionRecord, Tombstone},
     signal::{
@@ -127,6 +137,10 @@ pub use crate::{
         Actor, Decision, MAX_REASON_LEN, Reason, Standing, StandingClass, StandingSnapshot,
     },
     store::{Account, Found, IdentityStore, NewAccount, SessionStore, TotpState},
+    throttle::{
+        Backoff, Limit, MemoryThrottle, PeerTrust, Place, Pool, THROTTLE_ENTRY_BYTES, Take,
+        ThrottleKey, ThrottleKind, ThrottlePolicy, ThrottleStore,
+    },
     time::{Clock, ManualClock, SystemClock, UnixTime},
     token::{
         SessionToken, TOKEN_TEXT_LEN, TOKEN_VERSION, TokenCheck, TokenDigest, check as check_token,

@@ -13,6 +13,113 @@
 
 ---
 
+## [0.6.0] - 2026-12-30
+
+Update if strangers can reach your login page.
+
+### Before you update
+
+- **The counts leave the identity store.** Up to 0.5 the failure counts
+  lived in your `IdentityStore`, so several nodes or processes shared them
+  through your database. Now each process counts in memory on its own until
+  you pass one shared `throttle_store`, and a restart forgets the counts.
+- **With the default `PeerTrust::Unknown`, one account gets about 2,900
+  checked guesses a day** from a single address (about 960 before). Say
+  `PeerTrust::Real` when the peer address is the client's own.
+- **`SignalKind::AccountLocked` is no longer reported.** An alert built on it
+  goes quiet; watch `NameUnderPressure`, `SourcePaused` and
+  `CodeStepLocked` instead.
+- **Everyone signs in once first.** Right after the update no browser and no
+  address is known yet, so until a person has signed in once they wait like
+  a stranger while somebody guesses at their account.
+
+### Changed
+
+- Sign-in limits in place of the account lock. Every limit counts a place
+  before the password is checked, and a right password gives its places
+  back. Nobody can lock a person out: a browser that signed in before and
+  a passkey always get in. On a new browser you may have to wait while
+  somebody is guessing.
+  - One address and one name: 5 failures in 15 minutes pause the pair,
+    doubling up to a day. After 20 failures in a day the pair gets one
+    check every 15 minutes instead of being refused. IPv6 counts by /64,
+    and by /48 with 20.
+  - One address across every name: 50 failures in 15 minutes (200 for an
+    IPv6 /48). A right password gives back only its own place.
+  - The name alone never locks: after 20 failures in 15 minutes its checks
+    are rationed. Addresses with fewer than three failures on it get one
+    every 30 seconds, the rest share one every 2 minutes.
+  - An address the account signed in from (IPv4 /24 or IPv6 /48, after
+    every factor passed) has its own allowance of 5 failures in 15
+    minutes. The last 5 are kept as keyed digests for 90 days.
+    `forget_known_addresses` removes them when an account is deleted.
+  - A browser that signed in before has its own allowance of 5 failures,
+    shown by a signed cookie, and signs in the normal way past it.
+  - Codes at sign-in: 10 wrong codes an hour lock the code step for an
+    hour, doubling, per account; a known browser has its own count.
+    Recovery codes (1,000 an hour) and passkeys still work.
+- `change_password` takes the client and returns a known-browser cookie:
+  the browser that changed the password stays known, its address is
+  remembered, and every other browser and session ends. Call it only after
+  a proof of identity (the old password or a reset email), never from a
+  bare session.
+- After a password rehash the new hash is the one the known-browser
+  cookies are tied to, so a cookie made in the same sign-in works.
+- The limits by address count only with `PeerTrust::Real`. The default,
+  `PeerTrust::Unknown`, leaves them off and reports
+  `SignalKind::AddressesNotTrusted` once when the gate is built. With
+  `Real`, an address the gate can't use (none, `0.0.0.0`, loopback) reports
+  it once too. IPv4-mapped and NAT64 (`64:ff9b::/96`) addresses count as
+  their IPv4 address.
+- `FAILURE_MESSAGE` reads "That didn't work. If you're sure, wait a minute
+  or use a browser you've signed in with before.", for every refusal.
+- A right step-up code no longer clears anything on the sign-in side.
+- `IdentityStore::record_failure`, `record_unknown_failure`, `lock_until`
+  and `clear_failures` are no longer called; they leave the trait in 0.7.
+  A lock set by an older version is still honoured until it runs out.
+- The labels hashed under the challenge key each end with a zero byte, so
+  none is the beginning of another. At the update, a code step that is
+  pending and the current `check_totp` count start afresh once.
+
+### Added
+
+- `confirm_password(user, session, password, &client)`: a signed-in person
+  types the password once and gets a known-browser cookie, for browsers
+  that were signed in before the update. Counted like `check_totp`.
+- A passkey as proof for one dangerous action: `action_challenge` and
+  `check_passkey`, with `Assertion`. The challenge works once, for
+  `ACTION_PROOF_TTL` (a minute), and only for the account, the session and
+  the action text it was made for. User verification is required, the
+  passkey must be the account's own, and its counter must move forward.
+  `ACTION_PROOF_CHECKS` per `STEP_UP_PERIOD`, a count of its own that never
+  locks the account.
+- `PASSKEY_ALGORITHMS`, the COSE ids to put in `pubKeyCredParams`.
+- The `IdentityStore::advance_sign_count` docs say why 0 after 0 must be
+  accepted (synced passkeys keep no counter) and that the compare and
+  store must be one step.
+- `PeerTrust`, `ThrottlePolicy`, `Limit`, `Backoff`, the `ThrottleStore`
+  trait with `ThrottleKey`, `ThrottleKind`, `Pool`, `Place` and `Take`, and
+  `MemoryThrottle`: one bounded map per pool, so nothing a stranger can
+  create pushes out a running count. A full map drops the smallest and
+  oldest counts first, a few at a time, never a running pause, and says so
+  once through `ThrottleStore::crowded`.
+- `AuthGateBuilder::throttle_policy`, `throttle_store` and `peer_trust`;
+  `AuthGate::throttle_policy`, `peer_trust` and `device_token`.
+- `DeviceToken`, `DEVICE_TTL` and `Presented::device`.
+- `FailureReason::Throttled` and `FailureReason::CodeStepLocked`.
+- Signals: `SignInThrottled`, `SourcePaused`, `NameUnderPressure`,
+  `DevicePaused`, `AddressShared`, `AddressesNotTrusted`, `CodeStepLocked`,
+  `WrongCodes` (the last code of a prompt was wrong, after the right
+  password) and `ThrottleFull` (at most once an hour).
+
+### Removed
+
+- `LockoutPolicy` and `AuthGateBuilder::lockout_policy`.
+
+See [`docs/release/v0.6.0.md`](./docs/release/v0.6.0.md).
+
+---
+
 ## [0.5.4] - 2026-12-30
 
 ### Changed
