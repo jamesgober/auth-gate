@@ -13,7 +13,9 @@ Everything is re-exported at the crate root; `webauthn` holds the WebAuthn parse
 | `sign_in_passkey(&RelyingParty, credential, client_data_json, authenticator_data, signature, &Presented) -> SignIn` | a passkey assertion |
 | `issue(Verified, Payload, &Presented) -> Result<Issued>` | start the session (ends the presented one) |
 | `sign_out`, `end_session`, `sign_out_everywhere`, `sessions_of` | ending sessions |
-| `create_account`, `hash_password`, `change_password`, `set_standing` | accounts |
+| `create_account`, `hash_password`, `set_standing` | accounts |
+| `change_password(user, password, &Presented) -> Result<DeviceToken>` | after a proof of identity only (the old password, a reset email): ends every session and other known browser, remembers the address, and returns the cookie for this browser |
+| `confirm_password(user, SessionId, password, &Presented) -> Result<DeviceToken, Failure>` | a signed-in person types the password once and the browser becomes known; counted like `check_totp` |
 | `enroll_totp`, `confirm_totp`, `remove_totp`, `new_recovery_codes` | second factors |
 | `check_totp(user, code, &Presented) -> Result<(), Failure>` | a fresh code from a signed-in account (before a dangerous action), on its own count (`STEP_UP_CHECKS` per `STEP_UP_PERIOD`) |
 | `passkey_registration`, `register_passkey`, `passkey_challenge` | passkeys |
@@ -29,11 +31,11 @@ Everything is re-exported at the crate root; `webauthn` holds the WebAuthn parse
 | Item | Purpose |
 |---|---|
 | `PeerTrust` | `Unknown` (default: no limits by address) or `Real` |
-| `ThrottlePolicy` | `address`, `address_wide`, `pair`, `pair_wide`, `pause`, `pressure`, `clean_every`, `dirty_every`, `remember_failure`, `remember_address`, `known_addresses`, `known_address`, `device`, `codes`, `codes_pause`, `recovery` |
+| `ThrottlePolicy` | `address`, `address_wide`, `pair`, `pair_wide`, `pause`, `pressure`, `pair_day`, `clean_every`, `dirty_every`, `slow_every`, `failed_after`, `remember_failure`, `remember_address`, `known_addresses`, `known_address`, `device`, `codes`, `codes_pause`, `recovery` |
 | `Limit`, `Backoff` | failures in a window; a doubling pause |
-| `ThrottleStore` | `take`, `give_back`, `draw`, `refund`, `pause`, `paused_until`, `remember`, `remembers`, `mark`, `marked`, `clear`, `purge`, each atomic per key |
-| `ThrottleKey`, `ThrottleKind`, `Pool`, `Place` | what a store counts: keyed digests in four bounded pools |
-| `MemoryThrottle` | the in-memory store (`new`, `with_caps`, `len`); `THROTTLE_ENTRY_BYTES` |
+| `ThrottleStore` | `take`, `give_back`, `settle`, `draw`, `refund`, `pause`, `paused_until`, `remember`, `remembers`, `mark`, `marked`, `clear`, `purge`, `crowded`, each atomic per key; keep pools apart, never push out a running count for something a stranger can create, and give each call a short timeout |
+| `ThrottleKey`, `ThrottleKind`, `Pool`, `Place`, `Take` | what a store counts: keyed digests in six bounded pools |
+| `MemoryThrottle` | the in-memory store (`new`, `with_caps`, `cap`, `len`); `THROTTLE_ENTRY_BYTES` |
 | `DeviceToken`, `DEVICE_TTL` | the known-browser cookie |
 
 ## Stores
