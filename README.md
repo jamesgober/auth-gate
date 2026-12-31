@@ -30,7 +30,7 @@
         <strong>MSRV is 1.85+</strong> (Rust 2024 edition). <code>#![forbid(unsafe_code)]</code>.
     </p>
     <blockquote>
-        <strong>Status: <code>0.6.0</code>, pre-release.</strong> Published on crates.io. The API may still change before 1.0.
+        <strong>Status: <code>0.6.1</code>, pre-release.</strong> Published on crates.io. The API may still change before 1.0.
     </blockquote>
 </div>
 
@@ -81,7 +81,7 @@ Guessing stays expensive, and nobody can lock you out of your own account by typ
 - **One address across every name:** 50 failures in 15 minutes pause the address (200 for an IPv6 /48). A right password from it gives back its own place, never the others'.
 - **The name alone:** after 20 failures in 15 minutes its checks are rationed, never locked. Addresses with fewer than three failures on the name get one check every 30 seconds; the rest share one every 2 minutes. An address the account signed in from before has an allowance of its own of 5 failures in 15 minutes (see Known addresses).
 - **A known browser** (one that signed in to the account before) skips all of that, with an allowance of its own of 5 failures. It shows this with a signed cookie from `device_token`. Past the allowance it signs in the normal way.
-- **Codes at sign-in:** 10 wrong codes in an hour lock the code step for an hour, doubling up to a day, per account. A known browser has its own count. Recovery codes have their own limit of 1,000 an hour, and passkeys still work. A mistyped recovery code ends that prompt: sign in again and type it once more. Whoever got there knew the password: `SignalKind::WrongCodes` and `SignalKind::CodeStepLocked` should tell the owner to change it.
+- **Codes at sign-in:** 10 wrong codes in an hour lock the code step for an hour, doubling up to a day, per account. A known browser has its own count. Recovery codes have their own limit of 1,000 an hour, and passkeys still work. A mistyped recovery code can be typed again on the same prompt when the identity store answers `has_recovery_code` (the memory store does); otherwise the person signs in again. Whoever got there knew the password: `SignalKind::WrongCodes` (the third wrong code in an hour) and `SignalKind::CodeStepLocked` should tell the owner to change it.
 - Every refusal shows the same message, right password or not: "That didn't work. If you're sure, wait a minute or use a browser you've signed in with before."
 
 ```rust
@@ -99,7 +99,7 @@ if let SignIn::Verified(proof) = gate.sign_in(name, password, &client) {
 }
 ```
 
-`change_password` and `confirm_password` also return a known-browser cookie, so the browser that changed the password, or that confirmed it once while signed in, stays known. A password change voids every other one. Call `change_password` only after a proof of identity (the old password, or the link from a reset email), never from a bare session. Ask for the password again with `confirm_password` only in a session you'd otherwise trust, and only for a session id you checked is real: it gives that session a cookie.
+`change_password` and `confirm_password` also return a known-browser cookie, so the browser that changed the password, or that confirmed it once while signed in, stays known. A password change voids every other one. Call `change_password` only after a proof of identity (the old password, or the link from a reset email), never from a bare session. Ask for the password again with `confirm_password` only in a session you'd otherwise trust, and only for a session id you checked is real: it gives that session a cookie. Each session gets 10 wrong tries in its life, on top of the account's 10 per 15 minutes; after that the person signs in again.
 
 **Say whether the address is real.** The default is `PeerTrust::Unknown`: the limits by address are off, because behind a proxy everybody has the proxy's address. With `PeerTrust::Unknown` there's only one bucket, so one stranger takes every place from an owner on a new browser, and a name gets about 2,900 checked guesses a day. A browser that signed in before and a passkey still get in, and no address is remembered. The gate reports `SignalKind::AddressesNotTrusted` once when it is built, and `peer_trust()` says how it runs. With `PeerTrust::Real` and nearly every request from one address, it reports `SignalKind::AddressShared`, and an address it can't use (none, `0.0.0.0`, loopback) reports `AddressesNotTrusted` once: check the proxy settings. Say `Real` behind a proxy by mistake and one stranger with 50 wrong passwords pauses the proxy's address, and with it every new browser on the site. If the address comes from a header your proxy sets, the proxy must overwrite that header: a client can send it too, and would then pick its own address.
 
@@ -151,7 +151,7 @@ gate.check_passkey(member.user(), member.session_id(), "delete project 42", &rp,
 
 - The challenge works once, for a minute, and only for that account, session and action text.
 - The person must be verified (a PIN, a face, a fingerprint), not just touch the key, and the passkey must be the account's own. Its signature counter must move forward, except that a passkey that always reports 0 is accepted: synced passkeys keep no counter. An own `IdentityStore` must accept 0 after 0 in `advance_sign_count`.
-- Each account gets 10 checks per 15 minutes, a count of their own, apart from sign-in and from `check_totp`. It never locks the account.
+- Each account gets 10 wrong proofs per 15 minutes, a count of their own, apart from sign-in and from `check_totp`; a right proof gives its place back. It never locks the account.
 - At registration, put `PASSKEY_ALGORITHMS` in `pubKeyCredParams`, so the browser only offers keys the gate accepts.
 
 **A passkey doesn't make the password sign-in any stronger.** An account with a passkey but no authenticator app still signs in with the password alone, and no recovery code is asked for: recovery codes only come into it when the account has an app. Signing in with the passkey is the strong way in; the password next to it stays as strong as the password. For an account that must always take two steps, add an authenticator app as well.

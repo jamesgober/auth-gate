@@ -904,6 +904,8 @@ struct Flaky {
     inner: MemorySessions,
     armed: std::sync::atomic::AtomicBool,
     calls: AtomicU32,
+    /// `end_all` fails this many more times.
+    end_all_fails: AtomicU32,
 }
 
 impl SessionStore for Flaky {
@@ -925,6 +927,11 @@ impl SessionStore for Flaky {
         self.inner.end(d, r, at)
     }
     fn end_all(&self, u: UserId, r: EndReason, at: UnixTime) -> Result<u32, StoreError> {
+        let left = self.end_all_fails.load(Ordering::SeqCst);
+        if left > 0 {
+            self.end_all_fails.store(left - 1, Ordering::SeqCst);
+            return Err(StoreError::Unavailable);
+        }
         self.inner.end_all(u, r, at)
     }
     fn sessions_of(&self, u: UserId) -> Result<Vec<SessionInfo>, StoreError> {
@@ -946,6 +953,7 @@ fn a_store_error_after_a_right_code_gives_its_place_back() {
         inner: MemorySessions::new(),
         armed: std::sync::atomic::AtomicBool::new(false),
         calls: AtomicU32::new(0),
+        end_all_fails: AtomicU32::new(0),
     });
     let gate = AuthGate::builder(GateKeys::derive(&[11; 32]).unwrap())
         .password_policy(PasswordPolicy::insecure_for_tests())
@@ -984,4 +992,51 @@ fn a_store_error_after_a_right_code_gives_its_place_back() {
         gate.second_factor(&c.to_text(), &code, &here),
         SignIn::Verified(_)
     ));
+}
+
+#[test]
+fn a_password_change_says_when_the_sessions_are_still_there() {
+    let clock = Arc::new(ManualClock::new(UnixTime::from_secs(1_700_000_000)));
+    let sessions = Arc::new(Flaky {
+        inner: MemorySessions::new(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+        calls: AtomicU32::new(0),
+        end_all_fails: AtomicU32::new(0),
+    });
+    let gate = AuthGate::builder(GateKeys::derive(&[12; 32]).unwrap())
+        .password_policy(PasswordPolicy::insecure_for_tests())
+        .clock(clock.clone())
+        .sessions(sessions.clone())
+        .peer_trust(PeerTrust::Real)
+        .build()
+        .unwrap();
+    let user = gate
+        .create_account("a@x.io", PW, Standing::Active, &[])
+        .unwrap();
+    let here = from("198.51.100.1");
+    let signed_in = |pw: &str| match gate.sign_in("a@x.io", pw, &here) {
+        SignIn::Verified(v) => gate.issue(v, Payload::EMPTY, &here).is_ok(),
+        _ => false,
+    };
+    assert!(signed_in(PW));
+    assert_eq!(gate.sessions_of(user).unwrap().len(), 1);
+    // One failure: tried again, all done.
+    sessions.end_all_fails.store(1, Ordering::SeqCst);
+    assert!(
+        gate.change_password(user, "second password 2", &here)
+            .is_ok()
+    );
+    assert!(gate.sessions_of(user).unwrap().is_empty());
+    // It keeps failing: the password is changed, and the error says the
+    // sessions are still there.
+    assert!(signed_in("second password 2"));
+    assert_eq!(gate.sessions_of(user).unwrap().len(), 1);
+    sessions.end_all_fails.store(2, Ordering::SeqCst);
+    assert!(matches!(
+        gate.change_password(user, "third password 3", &here),
+        Err(AuthError::SessionsLeft(_))
+    ));
+    assert_eq!(gate.sessions_of(user).unwrap().len(), 1);
+    assert!(signed_in("third password 3"));
+    assert_eq!(gate.sign_out_everywhere(user).unwrap(), 2);
 }

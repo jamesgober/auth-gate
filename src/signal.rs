@@ -101,10 +101,10 @@ pub enum SignalKind {
     /// after too many wrong codes. Whoever got there knew the password:
     /// tell the owner "somebody has your password, change it".
     CodeStepLocked,
-    /// A sign-in prompt used up all its codes, every one wrong, after a
-    /// right password. Whoever it was knew the password, or the owner
-    /// mistyped three times: tell the owner "if this wasn't you, change
-    /// your password".
+    /// The third wrong code at sign-in for an account within an hour,
+    /// once an hour, across prompts. Whoever it was knew the password, or
+    /// the owner mistyped again and again: tell the owner "if this wasn't
+    /// you, change your password".
     WrongCodes,
     /// A passkey ceremony refused.
     PasskeyFailed,

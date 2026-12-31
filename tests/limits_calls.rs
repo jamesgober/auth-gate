@@ -387,14 +387,26 @@ fn a_mistyped_recovery_code_and_then_the_right_one() {
         panic!()
     };
     let a = reason(w.gate.second_factor(&c.to_text(), "aaaaa-bbbbb", &home));
-    let b = reason(w.gate.second_factor(&c.to_text(), &codes[0], &home));
-    println!("mistyped {a:?}, then the right one in the same form {b:?}");
-    // The code itself is not lost.
+    assert_eq!(a, Some(FailureReason::WrongCode));
+    // The prompt stays open for the right one.
+    assert!(matches!(
+        w.gate.second_factor(&c.to_text(), &codes[0], &home),
+        SignIn::Verified(_)
+    ));
+    // A second click with the same code gets nothing more.
+    assert!(!matches!(
+        w.gate.second_factor(&c.to_text(), &codes[0], &home),
+        SignIn::Verified(_)
+    ));
     let SignIn::NeedsSecondFactor(c) = w.gate.sign_in("a@x.io", PW, &home) else {
         panic!()
     };
+    assert_eq!(
+        reason(w.gate.second_factor(&c.to_text(), &codes[0], &home)),
+        Some(FailureReason::WrongCode)
+    );
     assert!(matches!(
-        w.gate.second_factor(&c.to_text(), &codes[0], &home),
+        w.gate.second_factor(&c.to_text(), &codes[1], &home),
         SignIn::Verified(_)
     ));
 }
@@ -501,6 +513,64 @@ fn a_password_change_ends_every_other_way_in() {
 }
 
 #[test]
+fn right_confirmations_give_their_place_back() {
+    let w = world();
+    let a = account(&w, "a@x.io");
+    let home = from("198.51.100.1");
+    let sid = SessionId::from_bytes([20; 16]);
+    // An owner who stays signed in and confirms again and again.
+    for i in 0..30 {
+        assert!(
+            w.gate.confirm_password(a, sid, PW, &home).is_ok(),
+            "right one {i}"
+        );
+        w.clock.advance(Duration::from_secs(1_500));
+    }
+    // Ten wrong ones end that session's tries, a right one too.
+    for _ in 0..10 {
+        assert_eq!(
+            w.gate
+                .confirm_password(a, sid, "guess", &home)
+                .map_err(|f| f.reason())
+                .err(),
+            Some(FailureReason::WrongPassword)
+        );
+        w.clock.advance(Duration::from_secs(1_000));
+    }
+    let locked = |s| {
+        w.gate
+            .confirm_password(a, s, PW, &home)
+            .map_err(|f| f.reason())
+            .err()
+    };
+    assert_eq!(locked(sid), Some(FailureReason::Locked));
+    w.clock.advance(Duration::from_secs(3 * 3_600));
+    assert_eq!(locked(sid), Some(FailureReason::Locked));
+    // Another session of the same person still can.
+    assert_eq!(locked(SessionId::from_bytes([21; 16])), None);
+}
+
+#[test]
+fn ten_wrong_confirmations_at_once_are_all_a_session_gets() {
+    let w = world();
+    let a = account(&w, "a@x.io");
+    let home = from("198.51.100.1");
+    let sid = SessionId::from_bytes([22; 16]);
+    let mut wrong = 0;
+    for _ in 0..3 {
+        // A fresh account period each time, so only the session's count
+        // can stop them.
+        w.clock.advance(STEP_UP_PERIOD);
+        wrong += at_once(20, |_| {
+            w.gate
+                .confirm_password(a, sid, "guess", &home)
+                .is_err_and(|f| f.reason() == FailureReason::WrongPassword)
+        });
+    }
+    assert_eq!(wrong, 10);
+}
+
+#[test]
 fn confirm_password_is_counted_and_binds_to_the_account() {
     let w = world();
     let a = account(&w, "a@x.io");
@@ -525,9 +595,10 @@ fn confirm_password_is_counted_and_binds_to_the_account() {
         reason(w.gate.sign_in("a@x.io", PW, &away)),
         Some(FailureReason::Throttled)
     );
-    // The same guesses again for a day.
+    // The same guesses again for the rest of the session's life (12 hours
+    // at most; after that the session is gone).
     let mut day = 0;
-    for _ in 0..96 {
+    for _ in 0..47 {
         w.clock.advance(Duration::from_secs(900));
         for _ in 0..11 {
             day += u32::from(
@@ -537,7 +608,26 @@ fn confirm_password_is_counted_and_binds_to_the_account() {
             );
         }
     }
-    println!("guesses a day through confirm_password, from a stolen session: {day}");
+    // A session gets 10 wrong ones in its life, and this one used them above.
+    assert_eq!(day, 0);
+    let fresh = SessionId::from_bytes([10; 16]);
+    w.clock.advance(Duration::from_secs(900));
+    let n = (0..20)
+        .filter(|_| {
+            w.gate
+                .confirm_password(a, fresh, "guess", &home)
+                .is_err_and(|f| f.reason() == FailureReason::WrongPassword)
+        })
+        .count();
+    assert_eq!(n, 10);
+    w.clock.advance(Duration::from_secs(6 * 3_600));
+    assert_eq!(
+        w.gate
+            .confirm_password(a, fresh, PW, &home)
+            .map_err(|f| f.reason())
+            .err(),
+        Some(FailureReason::Locked)
+    );
     println!(
         "a made-up session id is accepted: {}",
         w.gate.confirm_password(b, sid, PW, &home).is_ok()
@@ -713,7 +803,8 @@ fn one_proof_sent_eight_times_at_once_works_once() {
                 &a.cred,
                 &ok
             ) != Err(FailureReason::Locked)),
-            2
+            // Seven wrong ones counted; the right one gave its place back.
+            3
         );
     }
 }
@@ -808,4 +899,168 @@ fn past_a_pause_a_known_address_has_five_and_no_more() {
     let _ = cookie(&w, "a@x.io", &home);
     let n = (0..60).filter(|_| wrong(&w, "a@x.io", &home)).count();
     assert_eq!(n, 10, "five of the pair, five of the address");
+}
+
+/// A full pool of accounts with two failures each keeps a name's pressure
+/// and its ration.
+#[test]
+fn a_full_pool_keeps_a_names_pressure() {
+    let store = Arc::new(MemoryThrottle::with_caps(1_000, 40_000, 1_000, 40_000));
+    let w = world_on(PeerTrust::Real, store);
+    account(&w, "a@x.io");
+    for i in 0..1_100 {
+        account(&w, &format!("p{i}@x.io"));
+    }
+    let (mut n, mut at, mut fresh) = (0, 100_000u32, 0u32);
+    let mut victim = |w: &World| {
+        let mut got = 0;
+        for _ in 0..60 {
+            if !wrong(w, "a@x.io", &crowd(fresh)) {
+                break;
+            }
+            fresh += 1;
+            got += 1;
+        }
+        got
+    };
+    n += victim(&w);
+    assert!(n <= 21);
+    let mut other = 0;
+    for round in 0..3 {
+        for i in 0..1_100 {
+            for _ in 0..2 {
+                other += u32::from(wrong(&w, &format!("p{i}@x.io"), &crowd(at)));
+            }
+            at += 1;
+            if i % 100 == 99 {
+                n += victim(&w);
+            }
+        }
+        println!("round {round}: {n} guesses on one name in one moment, {other} on others");
+    }
+    assert!(n <= 22, "{n}");
+}
+
+/// The code count of somebody under attack against many made-up accounts
+/// with more wrong codes each.
+/// A full pool of code counts keeps an account's limit.
+#[test]
+fn a_full_code_pool_keeps_the_limit() {
+    let store =
+        Arc::new(MemoryThrottle::with_caps(5_000, 40_000, 1_000, 40_000).cap(Pool::Codes, 100));
+    let w = world_on(PeerTrust::Real, store);
+    let user = account(&w, "a@x.io");
+    let _s = with_totp(&w, user);
+    let own: Vec<String> = (0..120)
+        .map(|i| {
+            let who = format!("m{i}@x.io");
+            let u = account(&w, &who);
+            let _ = with_totp(&w, u);
+            who
+        })
+        .collect();
+    let spend = |who: &str, n: u32| {
+        let mut got = 0;
+        let mut left = n;
+        while left > 0 {
+            let SignIn::NeedsSecondFactor(c) = w.gate.sign_in(who, PW, &from("203.0.113.66"))
+            else {
+                panic!()
+            };
+            for _ in 0..left.min(3) {
+                got += u32::from(
+                    reason(
+                        w.gate
+                            .second_factor(&c.to_text(), "000000", &from("203.0.113.66")),
+                    ) == Some(FailureReason::WrongCode),
+                );
+            }
+            left = left.saturating_sub(3);
+        }
+        got
+    };
+    let mut n = 0;
+    for _ in 0..3 {
+        n += spend("a@x.io", 8);
+        for who in &own {
+            spend(who, 9);
+        }
+    }
+    println!("codes checked on one account while 120 others fill 100 places: {n}");
+    assert!(n <= 10, "{n}");
+}
+
+/// Sign-ups beyond the pool's room: the remembered address may go, as the
+/// docs of `Pool::Homes` say, but the owner's known browser still gets in,
+/// and the site is told.
+#[test]
+fn a_remembered_address_and_many_sign_ups() {
+    let store = Arc::new(MemoryThrottle::with_caps(200, 40_000, 200, 40_000));
+    let w = world_on(PeerTrust::Real, store);
+    account(&w, "a@x.io");
+    let home = from("198.51.100.1");
+    let known = cookie(&w, "a@x.io", &home);
+    for i in 0..250 {
+        let who = format!("s{i}@x.io");
+        account(&w, &who);
+        let _ = w.gate.sign_in(&who, PW, &crowd(9_000 + i));
+    }
+    press(&w, "a@x.io", 0);
+    let address = reason(w.gate.sign_in("a@x.io", PW, &home));
+    let browser = reason(w.gate.sign_in(
+        "a@x.io",
+        PW,
+        &home.device(Some(known.as_str().as_bytes())),
+    ));
+    println!("after 250 sign-ups, room for 200: address {address:?}, browser {browser:?}");
+    assert!(w.signals.kinds().contains(&SignalKind::ThrottleFull));
+    assert_eq!(browser, None);
+}
+
+/// Two wrong codes a prompt, across a day, still tell the owner.
+#[test]
+fn wrong_codes_across_prompts_are_noticed() {
+    let w = world();
+    let user = account(&w, "a@x.io");
+    let _s = with_totp(&w, user);
+    let at = from("203.0.113.66");
+    let mut n = 0;
+    for _ in 0..24 {
+        for _ in 0..4 {
+            let SignIn::NeedsSecondFactor(c) = w.gate.sign_in("a@x.io", PW, &at) else {
+                panic!()
+            };
+            for _ in 0..2 {
+                n += u32::from(
+                    reason(w.gate.second_factor(&c.to_text(), "000000", &at))
+                        == Some(FailureReason::WrongCode),
+                );
+            }
+        }
+        w.clock.advance(Duration::from_secs(3_601));
+    }
+    let k = w.signals.kinds();
+    println!("{n} wrong codes in a day, two a prompt");
+    assert!(k.contains(&SignalKind::WrongCodes) || k.contains(&SignalKind::CodeStepLocked));
+}
+
+/// A clock stepping back keeps the limits that were running.
+#[test]
+fn a_clock_step_back_keeps_the_limits() {
+    for back in [30u64, 59, 61, 120, 3_600] {
+        let w = world();
+        let user = account(&w, "a@x.io");
+        let _s = with_totp(&w, user);
+        let locked = codes_checked(&w, 5);
+        press(&w, "b@x.io", 0);
+        let now = w.clock.now().as_millis();
+        w.clock.set(UnixTime::from_millis(now - back * 1_000));
+        let more = codes_checked(&w, 5);
+        let names = (0..40)
+            .filter(|&i| wrong(&w, "b@x.io", &crowd(700 + i)))
+            .count();
+        println!("{back} s back: {locked} codes before, {more} more; {names} more on the name");
+        assert_eq!(more, 0, "{back} s back");
+        assert_eq!(names, 0, "{back} s back");
+    }
 }

@@ -305,6 +305,33 @@ fn the_count_has_its_own_budget_and_never_locks_the_account() {
 }
 
 #[test]
+fn right_proofs_give_their_place_back() {
+    let w = world();
+    let o = owner(&w, "a@x.io", 1);
+    let mut counter = 0;
+    let mut right = |w: &World| {
+        counter += 1;
+        let ch = w.gate.action_challenge(o.user, session(1), ACTION).unwrap();
+        check(w, &o, session(1), ACTION, &sign(&o, &ch, counter, VERIFIED))
+    };
+    // Many right ones in a row: an owner confirming one action after another.
+    for _ in 0..3 * u32::from(ACTION_PROOF_CHECKS) {
+        assert_eq!(right(&w), Ok(()));
+    }
+    // Wrong ones still count, right ones between them or not.
+    let bad = |w: &World| {
+        let ch = w.gate.action_challenge(o.user, session(1), ACTION).unwrap();
+        let mut parts = sign(&o, &ch, 1_000, VERIFIED);
+        parts.2[0] ^= 1;
+        check(w, &o, session(1), ACTION, &parts)
+    };
+    for _ in 0..ACTION_PROOF_CHECKS {
+        assert_eq!(bad(&w), passkey(PasskeyError::BadSignature));
+    }
+    assert_eq!(right(&w), Err(FailureReason::Locked));
+}
+
+#[test]
 fn a_banned_account_proves_nothing() {
     let w = world();
     let o = owner(&w, "a@x.io", 1);

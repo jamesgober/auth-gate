@@ -20,7 +20,8 @@ use crate::{
     standing::{Standing, StandingClass, StandingSnapshot},
     store::{Account, Found, IdentityStore, NewAccount, SessionStore, TotpState},
     throttle::{
-        CodeAdmission, Limits, MemoryThrottle, PeerTrust, Subject, ThrottlePolicy, ThrottleStore,
+        CodeAdmission, Limits, MemoryThrottle, PeerTrust, Subject, ThrottleKey, ThrottlePolicy,
+        ThrottleStore,
     },
     time::{Clock, SystemClock, UnixTime},
     token::{self, SessionToken, TokenCheck, TokenDigest},
@@ -80,15 +81,18 @@ pub const CODE_ATTEMPTS: u8 = 3;
 /// the next period; it never locks the account.
 pub const STEP_UP_CHECKS: u8 = 10;
 
+/// Wrong passwords one session gets in its life for `confirm_password`.
+const SESSION_CONFIRMS: u8 = 10;
+
 /// The period [`STEP_UP_CHECKS`] counts in.
 pub const STEP_UP_PERIOD: Duration = Duration::from_secs(15 * 60);
 
 /// How long a challenge from [`AuthGate::action_challenge`] works.
 pub const ACTION_PROOF_TTL: Duration = Duration::from_secs(60);
 
-/// Passkey proofs [`AuthGate::check_passkey`] checks for one account per
-/// [`STEP_UP_PERIOD`], right or wrong. Past that it refuses unchecked until
-/// the next period; it never locks the account. A count of its own, apart
+/// Wrong passkey proofs [`AuthGate::check_passkey`] takes for one account
+/// in [`STEP_UP_PERIOD`]; a right proof gives its place back. Past that it
+/// refuses unchecked; it never locks the account. A count of its own, apart
 /// from [`STEP_UP_CHECKS`] and from sign-in.
 pub const ACTION_PROOF_CHECKS: u8 = 10;
 
@@ -987,16 +991,15 @@ impl AuthGate {
                 Err(_) => return failed(FailureReason::Unavailable),
             }
         }
-        let Some(attempt) = attempt else {
+        if attempt.is_none() {
             self.report(SignalKind::FactorFailed, 80, p, Some(user), None, now);
             return failed(FailureReason::Challenge);
-        };
-        // The prompt's last code, wrong like the others: somebody has the
-        // password, or the owner mistyped three times.
-        let last = attempt + 1 == CODE_ATTEMPTS;
-        let wrong = |this: &Self| {
+        }
+        // The account's third wrong code in an hour, across prompts: somebody
+        // has the password, or the owner mistypes again and again.
+        let wrong = |this: &Self, k: &ThrottleKey, place| {
             this.report(SignalKind::FactorFailed, 70, p, Some(user), None, now);
-            if last {
+            if this.limits.code_wrong(&this.keys, user, k, place, now) {
                 this.report(SignalKind::WrongCodes, 80, p, Some(user), None, now);
             }
             failed(FailureReason::WrongCode)
@@ -1029,17 +1032,38 @@ impl AuthGate {
                 .filter(|t| t.confirmed)
                 .and_then(|t| otp::totp_check(&t.secret, code, now));
             if step.is_none() {
-                self.limits.code_wrong(&code_key, place);
-                return wrong(self);
+                return wrong(self, &code_key, place);
             }
             step
         };
-        // The challenge is consumed before any code is: a replayed challenge
-        // never burns a fresh code.
+        // A recovery code the store says is wrong leaves the prompt open for
+        // the right one. Every other code consumes the challenge before the
+        // code is used, so a replayed challenge never uses up a code.
+        let digest = if recovery {
+            otp::recovery_digest(&self.keys, code)
+        } else {
+            None
+        };
+        if recovery {
+            let known = match &digest {
+                Some(d) => self.identities.has_recovery_code(user, d),
+                None => Ok(Some(false)),
+            };
+            match known {
+                Ok(Some(false)) => return wrong(self, &code_key, place),
+                Ok(_) => {}
+                Err(_) => return unavailable(),
+            }
+        }
         match self.sessions.use_once(opened.once_key, opened.expires, now) {
             Ok(true) => {}
             Ok(false) => {
-                self.limits.code_wrong(&code_key, place);
+                if self
+                    .limits
+                    .code_wrong(&self.keys, user, &code_key, place, now)
+                {
+                    self.report(SignalKind::WrongCodes, 80, p, Some(user), None, now);
+                }
                 self.report(SignalKind::FactorReplayed, 90, p, Some(user), None, now);
                 return failed(FailureReason::Replayed);
             }
@@ -1054,17 +1078,14 @@ impl AuthGate {
                 }
                 Err(_) => return unavailable(),
             },
-            None => match otp::recovery_digest(&self.keys, code)
-                .map(|d| self.identities.use_recovery_code(user, &d))
-            {
+            None => match digest.map(|d| self.identities.use_recovery_code(user, &d)) {
                 Some(Ok(true)) => true,
                 Some(Err(_)) => return unavailable(),
                 _ => false,
             },
         };
         if !accepted {
-            self.limits.code_wrong(&code_key, place);
-            return wrong(self);
+            return wrong(self, &code_key, place);
         }
         self.limits.code_right(&code_key, place);
         SignIn::Verified(self.complete(&account, Some(now), p, now))
@@ -1215,8 +1236,11 @@ impl AuthGate {
     ///
     /// # Errors
     ///
-    /// As [`hash_password`](Self::hash_password), or [`AuthError::Store`],
-    /// or [`AuthError::Random`] for the token.
+    /// As [`hash_password`](Self::hash_password), or [`AuthError::Store`]
+    /// when the password could not be stored, or [`AuthError::Random`] for
+    /// the token. [`AuthError::SessionsLeft`] when the password is changed
+    /// but the sessions could not be ended, after one more try: end them
+    /// with [`sign_out_everywhere`](Self::sign_out_everywhere).
     pub fn change_password(
         &self,
         user: UserId,
@@ -1227,7 +1251,15 @@ impl AuthGate {
         let tag = device::password_tag(&self.keys, Some(&hash));
         self.identities.set_password(user, hash)?;
         let now = self.clock.now();
-        self.sessions.end_all(user, EndReason::RevokedAll, now)?;
+        if self
+            .sessions
+            .end_all(user, EndReason::RevokedAll, now)
+            .is_err()
+        {
+            self.sessions
+                .end_all(user, EndReason::RevokedAll, now)
+                .map_err(AuthError::SessionsLeft)?;
+        }
         self.limits.remember(&self.keys, user, tag, p.peer, now);
         device::issue(&self.keys, user, tag, now)
     }
@@ -1245,6 +1277,13 @@ impl AuthGate {
     /// Counted like [`check_totp`](Self::check_totp): [`STEP_UP_CHECKS`]
     /// per [`STEP_UP_PERIOD`] per account, a count of its own, right or
     /// wrong, that never locks the account or touches its sign-in limits.
+    /// Each session also gets 10 wrong tries in its life, so a stolen
+    /// session is no way to guess the password: past that it refuses that
+    /// session with `Locked`, and the person signs in again. A right
+    /// password gives its place back, so an owner who stays signed in can
+    /// confirm as often as the account's count allows. With the in-memory
+    /// throttle store a restart forgets these counts; a shared
+    /// [`ThrottleStore`] keeps them.
     ///
     /// # Errors
     ///
@@ -1260,6 +1299,7 @@ impl AuthGate {
     ) -> Result<DeviceToken, Failure> {
         let refuse = |reason| Err(Failure { reason });
         let now = self.clock.now();
+        let id = session;
         let session = Some(session);
         let account = match self.identities.account(user) {
             Ok(Some(a)) => a,
@@ -1274,6 +1314,29 @@ impl AuthGate {
                 FailureReason::Locked
             });
         }
+        // A session gets a few wrong passwords in its life, so a stolen
+        // session is no way to guess the password. The session's count goes
+        // first, so a used-up session can't eat the account's; a right
+        // password, or a try nothing judged, gives its place back.
+        let (count, place) = match self.limits.admit_confirm(
+            &self.keys,
+            user,
+            id.as_bytes(),
+            self.session.absolute,
+            u32::from(SESSION_CONFIRMS),
+            now,
+        ) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                self.report(SignalKind::SignInBlocked, 90, p, Some(user), session, now);
+                return refuse(FailureReason::Locked);
+            }
+            Err(_) => return refuse(FailureReason::Unavailable),
+        };
+        let back = |reason| {
+            self.limits.code_right(&count, place);
+            Err(Failure { reason })
+        };
         let period_ms = duration_ms(STEP_UP_PERIOD).max(1);
         let period = now.as_millis() / period_ms;
         let until = UnixTime::from_millis((period + 1).saturating_mul(period_ms));
@@ -1291,18 +1354,20 @@ impl AuthGate {
             Ok(true) => {}
             Ok(false) => {
                 self.report(SignalKind::SignInBlocked, 80, p, Some(user), session, now);
-                return refuse(FailureReason::Locked);
+                return back(FailureReason::Locked);
             }
-            Err(_) => return refuse(FailureReason::Unavailable),
+            Err(_) => return back(FailureReason::Unavailable),
         }
         let Some(hash) = account.password.as_ref() else {
             let _ = self.hasher.dummy_check();
-            return refuse(FailureReason::NoPassword);
+            return back(FailureReason::NoPassword);
         };
         if !self.hasher.check(hash, password.as_bytes()) {
+            self.limits.settle(&count, place);
             self.report(SignalKind::SignInFailed, 70, p, Some(user), session, now);
             return refuse(FailureReason::WrongPassword);
         }
+        self.limits.code_right(&count, place);
         let tag = device::password_tag(&self.keys, Some(hash));
         self.limits.remember(&self.keys, user, tag, p.peer, now);
         device::issue(&self.keys, user, tag, now).map_err(|_| Failure {
@@ -1712,9 +1777,9 @@ impl AuthGate {
     /// account's own; its signature counter must move forward, except that
     /// a passkey that always reports 0 (synced passkeys keep no counter) is
     /// accepted, as [`IdentityStore::advance_sign_count`] says; and the
-    /// challenge works once. [`ACTION_PROOF_CHECKS`] per [`STEP_UP_PERIOD`]
-    /// are checked for an account; past that it refuses unchecked, and never
-    /// locks the account.
+    /// challenge works once. [`ACTION_PROOF_CHECKS`] wrong proofs per
+    /// [`STEP_UP_PERIOD`] for an account; past that it refuses unchecked, and
+    /// never locks the account. A right proof gives its place back.
     ///
     /// Call it with the signed-in session's account and id: without a
     /// session there is nothing to prove.
@@ -1761,76 +1826,83 @@ impl AuthGate {
                 FailureReason::Locked
             });
         }
-        // Claimed before it is checked, as in check_totp.
-        let period_ms = duration_ms(STEP_UP_PERIOD).max(1);
-        let period = now.as_millis() / period_ms;
-        let until = UnixTime::from_millis((period + 1).saturating_mul(period_ms));
-        let claimed = (0..ACTION_PROOF_CHECKS).try_fold(false, |done, i| {
-            if done {
-                return Ok(true);
-            }
-            self.sessions.use_once(
-                challenge::action_key(&self.keys, user, period, i),
-                until,
+        // Claimed before it is checked. A right proof, or one a store
+        // couldn't judge, gives its place back: nobody can guess a
+        // signature, so only wrong ones count.
+        let checks = u32::from(ACTION_PROOF_CHECKS);
+        let (count, place) =
+            match self
+                .limits
+                .admit_action(&self.keys, user, STEP_UP_PERIOD, checks, now)
+            {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    self.report(SignalKind::SignInBlocked, 80, p, Some(user), None, now);
+                    return refuse(FailureReason::Locked);
+                }
+                Err(_) => return refuse(FailureReason::Unavailable),
+            };
+        let judged = (|| {
+            let client = match passkey::check_client(rp, proof.client_data_json, Ceremony::Get) {
+                Ok(c) => c,
+                Err(e) => return fail(e),
+            };
+            let context =
+                challenge::action_context(&self.keys, session.as_bytes(), action.as_bytes());
+            let opened = challenge::open_in(
+                &self.keys,
+                &client.challenge,
+                Purpose::ActionProof,
                 now,
-            )
-        });
-        match claimed {
-            Ok(true) => {}
-            Ok(false) => {
-                self.report(SignalKind::SignInBlocked, 80, p, Some(user), None, now);
-                return refuse(FailureReason::Locked);
+                &context,
+            );
+            let Some(opened) = opened.filter(|o| o.user == Some(user)) else {
+                return fail(PasskeyError::Challenge);
+            };
+            let data = match passkey::check_authenticator(rp, proof.authenticator_data) {
+                Ok(d) => d,
+                Err(e) => return fail(e),
+            };
+            if data.flags & crate::webauthn::FLAG_UV == 0 {
+                return fail(PasskeyError::UserNotVerified);
             }
-            Err(_) => return refuse(FailureReason::Unavailable),
+            let key = match self.identities.passkey(proof.credential) {
+                Ok(Some((owner, key))) if owner == user => key,
+                Ok(_) => return fail(PasskeyError::UnknownCredential),
+                Err(_) => return refuse(FailureReason::Unavailable),
+            };
+            if let Err(e) = passkey::verify_signature(
+                &key,
+                proof.authenticator_data,
+                proof.client_data_json,
+                proof.signature,
+            ) {
+                return fail(e);
+            }
+            match self.sessions.use_once(opened.once_key, opened.expires, now) {
+                Ok(true) => {}
+                Ok(false) => return fail(PasskeyError::Challenge),
+                Err(_) => return refuse(FailureReason::Unavailable),
+            }
+            match self
+                .identities
+                .advance_sign_count(proof.credential, data.sign_count)
+            {
+                Ok(true) => Ok(()),
+                Ok(false) => fail(PasskeyError::CounterRegressed),
+                Err(_) => refuse(FailureReason::Unavailable),
+            }
+        })();
+        match &judged {
+            Ok(()) => self.limits.code_right(&count, place),
+            Err(f) if f.reason == FailureReason::Unavailable => {
+                self.limits.code_right(&count, place);
+            }
+            Err(_) => {
+                let _ = self.limits.store.settle(&count, place);
+            }
         }
-        let client = match passkey::check_client(rp, proof.client_data_json, Ceremony::Get) {
-            Ok(c) => c,
-            Err(e) => return fail(e),
-        };
-        let context = challenge::action_context(&self.keys, session.as_bytes(), action.as_bytes());
-        let opened = challenge::open_in(
-            &self.keys,
-            &client.challenge,
-            Purpose::ActionProof,
-            now,
-            &context,
-        );
-        let Some(opened) = opened.filter(|o| o.user == Some(user)) else {
-            return fail(PasskeyError::Challenge);
-        };
-        let data = match passkey::check_authenticator(rp, proof.authenticator_data) {
-            Ok(d) => d,
-            Err(e) => return fail(e),
-        };
-        if data.flags & crate::webauthn::FLAG_UV == 0 {
-            return fail(PasskeyError::UserNotVerified);
-        }
-        let key = match self.identities.passkey(proof.credential) {
-            Ok(Some((owner, key))) if owner == user => key,
-            Ok(_) => return fail(PasskeyError::UnknownCredential),
-            Err(_) => return refuse(FailureReason::Unavailable),
-        };
-        if let Err(e) = passkey::verify_signature(
-            &key,
-            proof.authenticator_data,
-            proof.client_data_json,
-            proof.signature,
-        ) {
-            return fail(e);
-        }
-        match self.sessions.use_once(opened.once_key, opened.expires, now) {
-            Ok(true) => {}
-            Ok(false) => return fail(PasskeyError::Challenge),
-            Err(_) => return refuse(FailureReason::Unavailable),
-        }
-        match self
-            .identities
-            .advance_sign_count(proof.credential, data.sign_count)
-        {
-            Ok(true) => Ok(()),
-            Ok(false) => fail(PasskeyError::CounterRegressed),
-            Err(_) => refuse(FailureReason::Unavailable),
-        }
+        judged
     }
 
     /// Drop expired sessions, spent challenges and expired sign-in counts.
