@@ -143,8 +143,8 @@ pub use crate::{
     },
     store::{Account, Found, IdentityStore, NewAccount, SessionStore, TotpState},
     throttle::{
-        Backoff, Limit, MemoryThrottle, PeerTrust, Place, Pool, THROTTLE_ENTRY_BYTES, Take,
-        ThrottleKey, ThrottleKind, ThrottlePolicy, ThrottleStore,
+        Backoff, Limit, MemoryThrottle, PeerTrust, Place, Pool, THROTTLE_ENTRY_BYTES,
+        THROTTLE_LEAST_KEYS, Take, ThrottleKey, ThrottleKind, ThrottlePolicy, ThrottleStore,
     },
     time::{Clock, ManualClock, SystemClock, UnixTime},
     token::{

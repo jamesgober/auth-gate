@@ -34,8 +34,8 @@ Everything is re-exported at the crate root; `webauthn` holds the WebAuthn parse
 | `ThrottlePolicy` | `address`, `address_wide`, `pair`, `pair_wide`, `pause` (addresses), `pair_pause` (a pair, 15 minutes each time), `pressure`, `pair_day`, `clean_every`, `dirty_every`, `slow_every`, `failed_after`, `remember_failure`, `remember_address`, `known_addresses`, `known_address`, `device`, `codes`, `codes_pause`, `recovery` |
 | `Limit`, `Backoff` | failures in a window; a doubling pause |
 | `ThrottleStore` | `take`, `give_back`, `settle`, `draw`, `refund`, `pause`, `paused_until`, `remember`, `remembers`, `mark`, `marked`, `clear`, `purge`, `crowded`, each atomic per key; keep pools apart, never push out a running count for something a stranger can create, and give each call a short timeout |
-| `ThrottleKey`, `ThrottleKind`, `Pool`, `Place`, `Take` | what a store counts: keyed digests in six bounded pools |
-| `MemoryThrottle` | the in-memory store (`new`, `with_caps`, `cap`, `len`); `THROTTLE_ENTRY_BYTES` |
+| `ThrottleKey`, `ThrottleKind`, `Pool`, `Place`, `Take` | what a store counts: keyed digests in seven bounded pools |
+| `MemoryThrottle` | the in-memory store (`new`, `with_caps`, `cap`, `len`); `THROTTLE_ENTRY_BYTES`, `THROTTLE_LEAST_KEYS` |
 | `DeviceToken`, `DEVICE_TTL` | the known-browser cookie |
 
 ## Checking passwords yourself

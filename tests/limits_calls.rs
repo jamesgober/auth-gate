@@ -943,22 +943,31 @@ fn a_full_pool_keeps_a_names_pressure() {
 
 /// The code count of somebody under attack against many made-up accounts
 /// with more wrong codes each.
-/// A full pool of code counts keeps an account's limit.
+/// A full pool of code counts keeps an account's limit while other
+/// accounts' counts fit in the part of the pool kept for grown counts
+/// (three quarters). Washing one out takes the passwords of more accounts
+/// than that, within the hour: `limits_full_pools` measures the price.
 #[test]
 fn a_full_code_pool_keeps_the_limit() {
     let store =
-        Arc::new(MemoryThrottle::with_caps(5_000, 40_000, 1_000, 40_000).cap(Pool::Codes, 100));
+        Arc::new(MemoryThrottle::with_caps(5_000, 40_000, 1_000, 40_000).cap(Pool::Codes, 64));
+    let pool = store.clone();
     let w = world_on(PeerTrust::Real, store);
     let user = account(&w, "a@x.io");
     let _s = with_totp(&w, user);
-    let own: Vec<String> = (0..120)
-        .map(|i| {
-            let who = format!("m{i}@x.io");
-            let u = account(&w, &who);
-            let _ = with_totp(&w, u);
-            who
-        })
-        .collect();
+    let made = |prefix: &str, n: u32| -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                let who = format!("{prefix}{i}@x.io");
+                let u = account(&w, &who);
+                let _ = with_totp(&w, u);
+                who
+            })
+            .collect()
+    };
+    // Twenty accounts with many wrong codes, forty with one each.
+    let own = made("m", 20);
+    let once = made("o", 40);
     let spend = |who: &str, n: u32| {
         let mut got = 0;
         let mut left = n;
@@ -985,8 +994,12 @@ fn a_full_code_pool_keeps_the_limit() {
         for who in &own {
             spend(who, 9);
         }
+        for who in &once {
+            spend(who, 1);
+        }
     }
-    println!("codes checked on one account while 120 others fill 100 places: {n}");
+    println!("codes checked on one account while 60 others fill 64 places: {n}");
+    assert_eq!(pool.len(Pool::Codes), 64, "full");
     assert!(n <= 10, "{n}");
 }
 

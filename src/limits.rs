@@ -536,7 +536,11 @@ impl SignInLimits {
         else {
             return Err(refused(FailureReason::InvalidInput));
         };
-        let own = match self.limits.admit_ticket(
+        // The account's count first, so every try renews it, also one the
+        // ticket then refuses; a locked code step costs the ticket nothing.
+        let device = self.known(user, cred, p, now);
+        let mut attempt = self.admit_code(user, device, recovery, p, now)?;
+        match self.limits.admit_ticket(
             &self.keys,
             user,
             &id,
@@ -544,22 +548,18 @@ impl SignInLimits {
             u32::from(CODE_ATTEMPTS),
             now,
         ) {
-            Ok(Some(held)) => held,
-            Ok(None) => return Err(refused(FailureReason::Locked)),
-            Err(_) => return Err(refused(FailureReason::Unavailable)),
-        };
-        let device = self.known(user, cred, p, now);
-        match self.admit_code(user, device, recovery, p, now) {
-            Ok(mut attempt) => {
+            Ok(Some(own)) => {
                 attempt.ticket = Some(own);
                 attempt.tag = Some(tag);
                 Ok(attempt)
             }
-            Err(r) => {
-                // A code the account's count refuses costs the ticket
-                // nothing.
-                self.limits.code_right(&own.0, own.1);
-                Err(r)
+            Ok(None) => {
+                attempt.give_places_back();
+                Err(refused(FailureReason::Locked))
+            }
+            Err(_) => {
+                attempt.give_places_back();
+                Err(refused(FailureReason::Unavailable))
             }
         }
     }

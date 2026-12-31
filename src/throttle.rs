@@ -25,7 +25,7 @@
 //! key is a keyed digest.
 
 use core::{fmt, net::IpAddr, time::Duration};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crypt_io::mac;
 
@@ -301,27 +301,45 @@ pub enum Pool {
     /// it is full, the shortest and oldest lists go first, and their owners
     /// lose the allowance of a known address until they sign in again. A
     /// known browser and a passkey still get in.
+    ///
+    /// "Shortest and oldest": lists of one address that fill a quarter of
+    /// the pool or more go first, oldest sign-in first, then the longer
+    /// lists, oldest sign-in first.
     Homes,
     /// Codes at sign-in, and password confirmations in signed-in sessions.
     /// Only somebody with the password, or signed in, makes these.
     ///
     /// Size it for the accounts with an authenticator that sign in within
     /// an hour, plus the sessions that confirm a password within their
-    /// life, plus the sign-ins with a code step in the last 5 minutes: each
-    /// keeps a small entry for its code ticket. When it is full, a count that was pushed out starts over, and
-    /// [`ThrottleStore::crowded`] says so; a session whose confirmations
-    /// were all right holds no places and goes first.
+    /// life. Each such account keeps up to two entries here for an hour
+    /// (its code count and the count for the warning), each session one
+    /// for its life; 50,000 keys take about 15 MB. When it is full, a count
+    /// that was pushed out starts over, and [`ThrottleStore::crowded`] says
+    /// so. Every code tried renews the account's count, so it stays while
+    /// codes are tried; pushing out an idle one takes three quarters of the
+    /// pool in other accounts' counts, and each of those needs that
+    /// account's password.
     Codes,
+    /// Wrong codes on one code ticket. A right password makes a ticket, and
+    /// one password makes as many as it likes, so tickets have a pool of
+    /// their own and never push out an account's count.
+    ///
+    /// Size it for the sign-ins with a code step within 5 minutes: each
+    /// keeps one small entry for its ticket, for 5 minutes; 50,000 keys
+    /// take about 15 MB. When it is full, a ticket's count that was pushed
+    /// out starts over; the account's count in [`Pool::Codes`] still holds.
+    Tickets,
 }
 
 impl Pool {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; POOLS] = [
         Self::Accounts,
         Self::Pairs,
         Self::Unknown,
         Self::Addresses,
         Self::Homes,
         Self::Codes,
+        Self::Tickets,
     ];
 
     const fn index(self) -> usize {
@@ -332,9 +350,13 @@ impl Pool {
             Self::Addresses => 3,
             Self::Homes => 4,
             Self::Codes => 5,
+            Self::Tickets => 6,
         }
     }
 }
+
+/// How many pools there are.
+const POOLS: usize = 7;
 
 /// One counted thing: a keyed digest, never a raw address or name.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -435,9 +457,26 @@ impl Take {
 ///
 /// Rules for every store:
 /// - Keep [`Pool`]s apart, so keys anybody can make never push out the
-///   ones that protect real accounts. When a pool is full, drop what has
-///   expired, then the smallest and oldest counts, never a running pause,
-///   and say so through [`crowded`](Self::crowded).
+///   ones that protect real accounts.
+/// - Either never drop a key before its time (a store with room for
+///   everything, or one that refuses with [`StoreError`] when full, so the
+///   sign-in is refused as unavailable), or drop in this order, and say
+///   so through [`crowded`](Self::crowded) when a count that was still
+///   running went:
+///   1. what has expired;
+///   2. then, if the pool's fresh keys (one place or none, no running
+///      pause, no running ration or pressure) fill a quarter of it or
+///      more, the fresh key written longest ago;
+///   3. else the grown key written longest ago.
+///
+///   "Written" means every call on the key that carries a time (take,
+///   draw, pause, mark, remember and the reads), a refused take too;
+///   giving back, settling and refunding may leave its age as it was. One sign-in writes several keys
+///   into one pool, and each try at a name renews its counts, so in this
+///   order a full pool never drops the counts somebody is guessing against
+///   now, and never one sign-in's counts each other. Ties go by a counter
+///   that rises with every write; never by the order of a hash map, and
+///   never the smallest count first.
 /// - State written more than a minute after `at` is from a clock that was
 ///   ahead or stepped back: move its times back by the difference, so what
 ///   was running keeps the time it had left, neither cleared nor longer.
@@ -596,6 +635,11 @@ struct Entry {
     keep_until: u64,
     /// The last write, Unix ms.
     written: u64,
+    /// The map's write counter at the last write: its place in the order
+    /// of [`Map::fresh`] or [`Map::grown`]. 0 before the first.
+    seq: u64,
+    /// Which of the two it is filed under.
+    grown: bool,
 }
 
 impl Entry {
@@ -628,13 +672,13 @@ impl Entry {
         self.written = now;
     }
 
-    /// Order for dropping when a pool is full, lowest first: what has
-    /// expired, then counts without a running pause, smallest and oldest
-    /// first. A name's pressure and its rations, while they run, rank with
-    /// the pauses: they are small but hold a name under guessing back.
-    fn rank(&self, kind: ThrottleKind, now: u64) -> (bool, usize, u64) {
+    /// Grown: two or more places, items, a draw or a mark in it, or a
+    /// running pause. A name's pressure and its rations count as grown
+    /// while they run: they are small but hold a name under guessing back.
+    /// Everything else is fresh, one-time keys among them.
+    fn is_grown(&self, kind: ThrottleKind, now: u64) -> bool {
         if self.keep_until <= now {
-            return (false, 0, 0);
+            return false;
         }
         let size = self.places.len()
             + self.items.iter().filter(|(_, u)| *u > now).count()
@@ -648,35 +692,144 @@ impl Entry {
             | ThrottleKind::Slow => self.next_draw > now,
             _ => false,
         };
-        (self.paused_until > now || holds, size, self.written)
+        size >= 2 || self.paused_until > now || holds
+    }
+
+    /// Still counting something: pushing it out loses a count.
+    fn running(&self, now: u64) -> bool {
+        self.keep_until > now
+            && (!self.places.is_empty()
+                || self.paused_until > now
+                || self.next_draw > now
+                || self.marked_until > now
+                || self.items.iter().any(|(_, u)| *u > now))
     }
 }
 
+/// One pool. Its keys are filed in two orders by their last write: fresh
+/// and grown (see [`Entry::is_grown`]). When the pool is full, what has
+/// expired goes first; then the oldest fresh key while fresh keys hold
+/// their share ([`fresh_share`]) or more, else the oldest grown key. A flood
+/// of one-time keys only runs through the fresh share, and one attempt's
+/// keys are always the newest, so they never push each other out.
 #[derive(Default)]
 struct Map {
     keys: HashMap<ThrottleKey, Entry>,
+    /// Fresh keys by write counter, oldest first.
+    fresh: BTreeMap<u64, ThrottleKey>,
+    /// Grown keys by write counter, oldest first.
+    grown: BTreeMap<u64, ThrottleKey>,
+    /// Rises with every write.
+    seq: u64,
     tidied: u64,
     next_id: u64,
+}
+
+/// The fewest keys the fresh share holds: more than one attempt writes
+/// into one pool (a pair's counts are the most, six).
+const FRESH_LEAST: usize = 8;
+
+/// The smallest pool [`MemoryThrottle`] keeps; a smaller bound is raised to
+/// it.
+pub const THROTTLE_LEAST_KEYS: usize = 4 * FRESH_LEAST;
+
+/// Fresh keys a pool of `cap` keeps before the oldest of them goes.
+const fn fresh_share(cap: usize) -> usize {
+    let quarter = cap / 4;
+    if quarter < FRESH_LEAST {
+        FRESH_LEAST
+    } else {
+        quarter
+    }
+}
+
+impl Map {
+    /// File `key` again after a change, with a new write counter when
+    /// `renew`. `now` decides fresh or grown.
+    fn file(&mut self, key: &ThrottleKey, now: u64, renew: bool) {
+        let Self {
+            keys,
+            fresh,
+            grown,
+            seq,
+            ..
+        } = self;
+        let Some(e) = keys.get_mut(key) else {
+            return;
+        };
+        if e.seq != 0 {
+            if e.grown {
+                grown.remove(&e.seq);
+            } else {
+                fresh.remove(&e.seq);
+            }
+        }
+        if renew || e.seq == 0 {
+            *seq += 1;
+            e.seq = *seq;
+        }
+        e.grown = e.is_grown(key.kind(), now);
+        if e.grown {
+            grown.insert(e.seq, *key);
+        } else {
+            fresh.insert(e.seq, *key);
+        }
+    }
+
+    /// Drop `key` and its place in the order.
+    fn drop_key(&mut self, key: &ThrottleKey) -> Option<Entry> {
+        let e = self.keys.remove(key)?;
+        if e.grown {
+            self.grown.remove(&e.seq);
+        } else {
+            self.fresh.remove(&e.seq);
+        }
+        Some(e)
+    }
+
+    /// Drop everything that has expired.
+    fn sweep(&mut self, now: u64) -> usize {
+        let Self {
+            keys, fresh, grown, ..
+        } = self;
+        let before = keys.len();
+        keys.retain(|_, e| {
+            e.rebase(now);
+            let keep = e.keep_until > now;
+            if !keep {
+                if e.grown {
+                    grown.remove(&e.seq);
+                } else {
+                    fresh.remove(&e.seq);
+                }
+            }
+            keep
+        });
+        before - keys.len()
+    }
 }
 
 /// Wrong codes in an account's hour before `SignalKind::WrongCodes`.
 const WARN_AFTER: u32 = 3;
 
-/// Bytes one tracked key takes, about (the entry, the map slot, and room
-/// for a few places). The address and pair counts hold at most their limit
+/// Bytes one tracked key takes, about (the entry, the map slot, its place
+/// in the order of what goes first, and room for a few places). The address and pair counts hold at most their limit
 /// in places, 16 bytes each, and an account's known addresses at most
 /// [`ThrottlePolicy::known_addresses`] items, 40 bytes each. See
 /// [`MemoryThrottle::new`] for whole pools.
-pub const THROTTLE_ENTRY_BYTES: usize = 192;
+pub const THROTTLE_ENTRY_BYTES: usize = 288;
 
 /// The in-memory [`ThrottleStore`]: one bounded map per [`Pool`]. When a map
-/// is full, what has expired goes first, then the smallest and oldest
-/// counts, a few at a time; a running pause goes only when every key has
-/// one. Dropping a running count is reported through
+/// is full, it drops in the order [`ThrottleStore`] gives: what has
+/// expired, then the oldest one-time keys while they fill a quarter of the
+/// pool, else the oldest grown ones. Every write renews a key, so a count
+/// somebody is guessing against stays while they guess; pushing out one
+/// that was idle takes writes to three quarters of the pool's size of
+/// other grown keys after it. Dropping a running count is reported through
 /// [`crowded`](ThrottleStore::crowded).
 pub struct MemoryThrottle {
-    maps: [Mutex<Map>; 6],
-    caps: [usize; 6],
+    maps: [Mutex<Map>; POOLS],
+    caps: [usize; POOLS],
     crowded: core::sync::atomic::AtomicBool,
 }
 
@@ -705,37 +858,53 @@ fn poisoned<T>(_: T) -> StoreError {
 impl MemoryThrottle {
     /// Default bounds: 100,000 account keys, 200,000 pairs, 100,000 keys for
     /// names without an account, 200,000 addresses, 100,000 accounts'
-    /// remembered addresses and 50,000 code counts.
+    /// remembered addresses, 50,000 code counts and 50,000 code tickets.
     ///
-    /// Full, that is about 150 MB with one failure per key, 180 MB with five
-    /// failures per address and five remembered addresses per account, and
-    /// 360 MB with fifty failures per address (see
+    /// Full, the pairs, addresses, names without an account and remembered
+    /// addresses take about 210 MB with one failure per key, 240 MB with
+    /// five failures per address and five remembered addresses per account,
+    /// and 420 MB with fifty failures per address; the code counts and
+    /// tickets about 35 MB more, the account keys about 30 MB (see
     /// [`THROTTLE_ENTRY_BYTES`]). A pool fills only under a large attack or
     /// on a very large site; set smaller caps with
     /// [`with_caps`](Self::with_caps) and [`cap`](Self::cap). A new key in a
-    /// full pool costs about 0.1 ms on average: room is made a batch at a
-    /// time.
+    /// full pool costs a few microseconds; once a second it sweeps what
+    /// has expired, a few milliseconds for 200,000 keys.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_caps(100_000, 200_000, 100_000, 200_000).cap(Pool::Codes, 50_000)
+        Self::with_caps(100_000, 200_000, 100_000, 200_000)
+            .cap(Pool::Codes, 50_000)
+            .cap(Pool::Tickets, 50_000)
     }
 
-    /// Custom bounds for the four main pools. [`Pool::Homes`] and
-    /// [`Pool::Codes`] get the accounts' bound; change them with
-    /// [`cap`](Self::cap).
+    /// Custom bounds for the four main pools. [`Pool::Homes`],
+    /// [`Pool::Codes`] and [`Pool::Tickets`] get the accounts' bound; change
+    /// them with [`cap`](Self::cap). A bound under
+    /// [`THROTTLE_LEAST_KEYS`] is raised to it.
     #[must_use]
     pub fn with_caps(accounts: usize, pairs: usize, unknown: usize, addresses: usize) -> Self {
+        let at_least = |n: usize| n.max(THROTTLE_LEAST_KEYS);
+        let accounts = at_least(accounts);
         Self {
             maps: Default::default(),
-            caps: [accounts, pairs, unknown, addresses, accounts, accounts],
+            caps: [
+                accounts,
+                at_least(pairs),
+                at_least(unknown),
+                at_least(addresses),
+                accounts,
+                accounts,
+                accounts,
+            ],
             crowded: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// The bound of one pool.
+    /// The bound of one pool; one under [`THROTTLE_LEAST_KEYS`] is raised
+    /// to it, so one sign-in's keys always fit.
     #[must_use]
     pub fn cap(mut self, pool: Pool, keys: usize) -> Self {
-        self.caps[pool.index()] = keys;
+        self.caps[pool.index()] = keys.max(THROTTLE_LEAST_KEYS);
         self
     }
 
@@ -752,10 +921,15 @@ impl MemoryThrottle {
         f: impl FnOnce(&Entry) -> T,
     ) -> Result<Option<T>, StoreError> {
         let mut map = self.maps[key.pool.index()].lock().map_err(poisoned)?;
-        Ok(map.keys.get_mut(key).map(|e| {
-            e.rebase(now);
-            f(e)
-        }))
+        let Some(e) = map.keys.get_mut(key) else {
+            return Ok(None);
+        };
+        e.rebase(now);
+        let out = f(e);
+        // Looked at for a try: as new as a write, so a pause or a name's
+        // pressure that is only read stays while the guessing goes on.
+        map.file(key, now, true);
+        Ok(Some(out))
     }
 
     fn change<T>(
@@ -764,7 +938,13 @@ impl MemoryThrottle {
         f: impl FnOnce(&mut Entry) -> T,
     ) -> Result<Option<T>, StoreError> {
         let mut map = self.maps[key.pool.index()].lock().map_err(poisoned)?;
-        Ok(map.keys.get_mut(key).map(f))
+        let Some(e) = map.keys.get_mut(key) else {
+            return Ok(None);
+        };
+        let at = e.written;
+        let out = f(e);
+        map.file(key, at, false);
+        Ok(Some(out))
     }
 
     /// Write to `key`'s entry, making room when the pool is full. `f` gets
@@ -789,40 +969,55 @@ impl MemoryThrottle {
         let e = map.keys.entry(*key).or_default();
         e.rebase(now);
         e.written = e.written.max(now);
-        Ok(f(e, id))
+        let out = f(e, id);
+        map.file(key, now, true);
+        Ok(out)
     }
 
-    /// Room in a full map: what has expired (a full sweep at most once a
-    /// second), then a batch of the lowest-ranked keys. True when a key
-    /// that was still running went.
+    /// Room for one more key in a full map: what has expired (a full sweep
+    /// at most once a second), then the oldest fresh key while fresh keys
+    /// hold their share or more, else the oldest grown one. True when a
+    /// key that was still counting went.
     fn make_room(map: &mut Map, cap: usize, now: u64) -> bool {
         if now.saturating_sub(map.tidied) >= 1000 || now < map.tidied {
             map.tidied = now;
-            map.keys.retain(|_, e| {
-                e.rebase(now);
-                e.keep_until > now
-            });
+            map.sweep(now);
         }
-        if map.keys.len() < cap {
-            return false;
-        }
-        let batch = (cap / 256).max(1);
-        let need = (map.keys.len() + batch - cap).min(map.keys.len());
-        for e in map.keys.values_mut() {
-            e.rebase(now);
-        }
-        let mut ranked: Vec<((bool, usize, u64), ThrottleKey)> = map
-            .keys
-            .iter()
-            .map(|(k, e)| (e.rank(k.kind(), now), *k))
-            .collect();
-        if need < ranked.len() {
-            ranked.select_nth_unstable_by_key(need, |r| r.0);
-        }
+        let share = fresh_share(cap);
         let mut running = false;
-        for (rank, k) in ranked.iter().take(need) {
-            running |= rank.0 || rank.1 > 0;
-            map.keys.remove(k);
+        while map.keys.len() >= cap {
+            let from_fresh = map.fresh.len() >= share || map.grown.is_empty();
+            let first = if from_fresh {
+                map.fresh.first_key_value()
+            } else {
+                map.grown.first_key_value()
+            };
+            let Some((_, key)) = first.map(|(s, k)| (*s, *k)) else {
+                break;
+            };
+            let Some(e) = map.keys.get_mut(&key) else {
+                // Not in the map: only the order held it.
+                if from_fresh {
+                    map.fresh.pop_first();
+                } else {
+                    map.grown.pop_first();
+                }
+                continue;
+            };
+            e.rebase(now);
+            let (live, grown, counting) = (
+                e.keep_until > now,
+                e.is_grown(key.kind(), now),
+                e.running(now),
+            );
+            if !from_fresh && live && !grown {
+                // Grew lighter with time: file it with the fresh ones, at
+                // the same age.
+                map.file(&key, now, false);
+                continue;
+            }
+            running |= counting;
+            map.drop_key(&key);
         }
         running
     }
@@ -981,7 +1176,7 @@ impl ThrottleStore for MemoryThrottle {
 
     fn clear(&self, key: &ThrottleKey) -> Result<(), StoreError> {
         let mut map = self.maps[key.pool.index()].lock().map_err(poisoned)?;
-        map.keys.remove(key);
+        map.drop_key(key);
         Ok(())
     }
 
@@ -991,13 +1186,9 @@ impl ThrottleStore for MemoryThrottle {
             .iter()
             .map(|p| {
                 self.maps[p.index()].lock().map_or(0, |mut m| {
-                    let before = m.keys.len();
-                    m.keys.retain(|_, e| {
-                        e.rebase(now);
-                        e.keep_until > now
-                    });
+                    let gone = m.sweep(now);
                     m.keys.shrink_to_fit();
-                    before - m.keys.len()
+                    gone
                 })
             })
             .sum()
@@ -1801,7 +1992,7 @@ impl Limits {
         let k = key(
             keys,
             ThrottleKind::TicketCodes,
-            Pool::Codes,
+            Pool::Tickets,
             Some(Subject::Account(user)),
             id,
         );
@@ -1968,62 +2159,260 @@ mod tests {
         assert!(s.draw(&key, t + Duration::from_secs(60), every).unwrap());
     }
 
+    /// A key from a number, for pools larger than 256 keys.
+    fn kn(n: u32, pool: Pool) -> ThrottleKey {
+        let mut d = [0; 32];
+        d[..4].copy_from_slice(&n.to_be_bytes());
+        ThrottleKey::new(ThrottleKind::Pair, pool, d)
+    }
+
+    impl MemoryThrottle {
+        /// Held now, without counting as a look.
+        fn has(&self, key: &ThrottleKey) -> bool {
+            self.maps[key.pool.index()]
+                .lock()
+                .is_ok_and(|m| m.keys.contains_key(key))
+        }
+    }
+
+    const MIN15: Duration = Duration::from_secs(900);
+
+    /// `n` places on `key` at `t`.
+    fn grow(s: &MemoryThrottle, key: &ThrottleKey, t: UnixTime, n: u32) {
+        for _ in 0..n {
+            s.take(key, t, MIN15, 100).unwrap();
+        }
+    }
+
     #[test]
-    fn a_full_pool_drops_small_old_counts_and_never_a_pause() {
-        let s = MemoryThrottle::with_caps(3, 3, 3, 3);
+    fn small_bounds_are_raised() {
+        let s = MemoryThrottle::with_caps(3, 3, 3, 3).cap(Pool::Codes, 1);
         let t = UnixTime::from_secs(1_000);
-        let w = Duration::from_secs(900);
+        for n in 0..100 {
+            grow(&s, &kn(n, Pool::Accounts), t, 1);
+            grow(&s, &kn(n, Pool::Codes), t, 1);
+        }
+        assert_eq!(s.len(Pool::Accounts), THROTTLE_LEAST_KEYS);
+        assert_eq!(s.len(Pool::Codes), THROTTLE_LEAST_KEYS);
+    }
+
+    #[test]
+    fn a_flood_of_one_time_keys_stays_in_its_share() {
+        let s = MemoryThrottle::with_caps(64, 64, 64, 64);
+        let t = UnixTime::from_secs(1_000);
+        let grown: Vec<_> = (0..48).map(|n| kn(n, Pool::Pairs)).collect();
+        for k in &grown {
+            grow(&s, k, t, 2);
+        }
+        for n in 1_000..11_000 {
+            grow(&s, &kn(n, Pool::Pairs), t, 1);
+        }
+        assert!(grown.iter().all(|k| s.has(k)), "every grown count stays");
+        assert_eq!(s.len(Pool::Pairs), 64);
+    }
+
+    /// One try writes several keys into one pool (a pair's counts). In a
+    /// pool full of larger counts they are the smallest, and must not push
+    /// each other out, or none of them ever fills.
+    #[test]
+    fn one_tries_keys_never_push_each_other_out() {
+        for filler in [1u32, 2, 3, 9] {
+            let s = MemoryThrottle::with_caps(64, 64, 64, 64);
+            let t = UnixTime::from_secs(1_000);
+            for n in 0..64 {
+                grow(&s, &kn(n, Pool::Pairs), t, filler);
+            }
+            let (a, b, c) = (
+                kn(500, Pool::Pairs),
+                kn(501, Pool::Pairs),
+                kn(502, Pool::Pairs),
+            );
+            let mut got = (0, 0, 0);
+            for _ in 0..100 {
+                got.0 += u32::from(s.take(&a, t, MIN15, 10).unwrap().place().is_some());
+                got.1 += u32::from(s.take(&b, t, MIN15, 3).unwrap().place().is_some());
+                got.2 += u32::from(s.take(&c, t, MIN15, 5).unwrap().place().is_some());
+            }
+            assert_eq!(got, (10, 3, 5), "fillers of {filler}");
+        }
+    }
+
+    /// Washing out a grown count takes at least two writes for each key of
+    /// the grown part, after the count's last write.
+    #[test]
+    fn washing_out_a_grown_count_costs_most_of_the_pool() {
+        let cap = 64;
+        let s = MemoryThrottle::with_caps(cap, cap, cap, cap);
+        let t = UnixTime::from_secs(1_000);
+        for n in 0..64 {
+            grow(&s, &kn(n, Pool::Pairs), t, 2);
+        }
+        let victim = kn(9_999, Pool::Pairs);
+        grow(&s, &victim, t, 4);
+        let mut writes = 0;
+        let mut n = 10_000;
+        while s.has(&victim) {
+            grow(&s, &kn(n, Pool::Pairs), t, 2);
+            writes += 2;
+            n += 1;
+        }
+        let least = 2 * (cap - fresh_share(cap));
+        assert!(writes >= least, "{writes} writes, at least {least}");
+    }
+
+    /// A count that is only looked at (a pause, a name's pressure) stays
+    /// while tries keep looking at it.
+    #[test]
+    fn a_look_keeps_a_count() {
+        let s = MemoryThrottle::with_caps(64, 64, 64, 64);
+        let t = UnixTime::from_secs(1_000);
         let b = Backoff {
-            first: w,
-            most: w,
-            forget_after: w,
+            first: MIN15,
+            most: MIN15,
+            forget_after: MIN15,
         };
-        // A pause, a count of three, and a count of one written first.
-        s.pause(&k(1, Pool::Accounts), t, &b).unwrap();
-        for _ in 0..3 {
-            s.take(&k(2, Pool::Accounts), t, w, 5).unwrap();
+        let paused = kn(1, Pool::Accounts);
+        s.pause(&paused, t, &b).unwrap();
+        for n in 10..10_000 {
+            grow(&s, &kn(n, Pool::Accounts), t, 2);
+            if n % 20 == 0 {
+                assert!(s.paused_until(&paused, t).unwrap().is_some(), "at {n}");
+            }
         }
-        let later = t + Duration::from_secs(1);
-        s.take(&k(3, Pool::Accounts), t, w, 5).unwrap();
-        // Made-up names fill their own pool, never the accounts'.
-        for n in 10..50 {
-            s.mark(&k(n, Pool::Unknown), t, t + Duration::from_secs(50_000))
-                .unwrap();
+    }
+
+    #[test]
+    fn expired_keys_go_first() {
+        let s = MemoryThrottle::with_caps(64, 64, 64, 64);
+        let t = UnixTime::from_secs(1_000);
+        let short = Duration::from_secs(1);
+        for n in 0..63 {
+            for _ in 0..3 {
+                s.take(&kn(n, Pool::Pairs), t, short, 100).unwrap();
+            }
         }
-        assert_eq!(s.len(Pool::Unknown), 3);
-        assert_eq!(s.len(Pool::Accounts), 3);
+        let one = kn(500, Pool::Pairs);
+        grow(&s, &one, t, 1);
+        let later = t + Duration::from_secs(5);
+        grow(&s, &kn(501, Pool::Pairs), later, 1);
+        assert!(s.has(&one), "the expired counts went, not the live one");
+        assert_eq!(s.len(Pool::Pairs), 2);
+    }
+
+    #[test]
+    fn a_running_count_that_goes_is_said_once() {
+        let s = MemoryThrottle::with_caps(64, 64, 64, 64);
+        let t = UnixTime::from_secs(1_000);
+        for n in 0..64 {
+            grow(&s, &kn(n, Pool::Accounts), t, 2);
+        }
         let _ = s.crowded();
-        // A fourth account key pushes out the smallest count.
-        s.take(&k(4, Pool::Accounts), later, w, 5).unwrap();
-        assert!(
-            s.paused_until(&k(1, Pool::Accounts), later)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            s.take(&k(2, Pool::Accounts), later, w, 3)
-                .unwrap()
-                .place()
-                .is_none()
-        );
-        assert_eq!(s.len(Pool::Accounts), 3);
+        grow(&s, &kn(1_000, Pool::Accounts), t, 1);
         assert!(s.crowded(), "a running count went");
         assert!(!s.crowded(), "said once");
-        // The next one pushes out the count of one, not the three.
-        s.take(&k(5, Pool::Accounts), later + Duration::from_secs(1), w, 5)
-            .unwrap();
-        assert!(
-            s.take(&k(2, Pool::Accounts), later, w, 3)
-                .unwrap()
-                .place()
-                .is_none()
-        );
-        assert!(
-            s.paused_until(&k(1, Pool::Accounts), later)
-                .unwrap()
-                .is_some()
-        );
-        assert_eq!(s.len(Pool::Accounts), 3);
+    }
+
+    /// The pool's order against a plain version of the rule that looks at
+    /// every key for every decision, over random writes, looks and pauses.
+    /// The plain version reads entries from a second store that never
+    /// fills, and drops there what it drops.
+    #[test]
+    fn the_order_agrees_with_a_plain_version() {
+        let mut seed = [0u8; 8];
+        crate::rand::fill(&mut seed).unwrap();
+        let mut x = u64::from_le_bytes(seed) | 1;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let b = Backoff {
+            first: Duration::from_secs(2),
+            most: Duration::from_secs(8),
+            forget_after: Duration::from_secs(10),
+        };
+        for round in 0..40 {
+            let cap = [32usize, 33, 40, 64, 100][round % 5];
+            let real = MemoryThrottle::with_caps(cap, cap, cap, cap);
+            let big = MemoryThrottle::with_caps(1 << 20, 1 << 20, 1 << 20, 1 << 20);
+            let mut plain: HashMap<ThrottleKey, (u64, bool)> = HashMap::new();
+            let (mut seq, mut tidied, mut t) = (0u64, 0u64, 1_000_000u64);
+            let entry_now = |key: &ThrottleKey, now: u64| -> (bool, bool) {
+                let mut m = big.maps[Pool::Pairs.index()].lock().unwrap();
+                let e = m.keys.get_mut(key).unwrap();
+                e.rebase(now);
+                (e.keep_until > now, e.is_grown(key.kind(), now))
+            };
+            for _ in 0..4_000 {
+                if next(8) == 0 {
+                    t += next(4_000);
+                }
+                let key = kn(u32::try_from(next(3 * cap as u64)).unwrap(), Pool::Pairs);
+                let at = UnixTime::from_millis(t);
+                let op = next(10);
+                let writes = op != 7 && op != 8;
+                // The plain version makes room first, the slow way.
+                if writes && !plain.contains_key(&key) && plain.len() >= cap {
+                    if t.saturating_sub(tidied) >= 1000 || t < tidied {
+                        tidied = t;
+                        let gone: Vec<ThrottleKey> = plain
+                            .keys()
+                            .filter(|k| !entry_now(k, t).0)
+                            .copied()
+                            .collect();
+                        for k in gone {
+                            plain.remove(&k);
+                            big.clear(&k).unwrap();
+                        }
+                    }
+                    let share = fresh_share(cap);
+                    while plain.len() >= cap {
+                        let fresh = plain.values().filter(|v| !v.1).count();
+                        let from_fresh = fresh >= share || fresh == plain.len();
+                        let (&k, _) = plain
+                            .iter()
+                            .filter(|(_, v)| v.1 != from_fresh)
+                            .min_by_key(|(_, v)| v.0)
+                            .unwrap();
+                        let (live, grown) = entry_now(&k, t);
+                        if !from_fresh && live && !grown {
+                            plain.get_mut(&k).unwrap().1 = false;
+                            continue;
+                        }
+                        plain.remove(&k);
+                        big.clear(&k).unwrap();
+                    }
+                }
+                let window = Duration::from_millis(500 + next(5_000));
+                for store in [&real, &big] {
+                    match op {
+                        7 | 8 => {
+                            let _ = store.paused_until(&key, at).unwrap();
+                        }
+                        9 => {
+                            let _ = store.pause(&key, at, &b).unwrap();
+                        }
+                        _ => {
+                            let _ = store.take(&key, at, window, 4).unwrap();
+                        }
+                    }
+                }
+                if writes || plain.contains_key(&key) {
+                    seq += 1;
+                    let grown = entry_now(&key, t).1;
+                    plain.insert(key, (seq, grown));
+                }
+                let m = real.maps[Pool::Pairs.index()].lock().unwrap();
+                assert_eq!(m.keys.len(), plain.len(), "round {round}: same keys");
+                for (k, e) in &m.keys {
+                    assert_eq!(plain.get(k), Some(&(e.seq, e.grown)), "round {round}");
+                    let filed = if e.grown { &m.grown } else { &m.fresh };
+                    assert_eq!(filed.get(&e.seq), Some(k), "filed where it says");
+                }
+                assert_eq!(m.keys.len(), m.fresh.len() + m.grown.len());
+            }
+        }
     }
 
     #[test]

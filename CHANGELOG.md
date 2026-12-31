@@ -21,6 +21,11 @@
   throttle store, no longer in the session store. With several nodes and a
   shared session store, pass one shared `throttle_store` too, or each node
   counts these on its own.
+- A `ThrottleStore` of your own either never drops a key before its time
+  or drops in the order its docs give: what has expired, then the oldest
+  one-time keys while they fill a quarter of the pool, then the oldest
+  grown keys, where every call with a time renews a key. `MemoryThrottle`
+  does this now.
 
 ### Added
 
@@ -35,6 +40,10 @@
   the others, and refuses a version that didn't change.
   `Credential::from_version` stands in for the hash in the known-browser
   cookie. `AuthGate` runs on it, so both do the same store work.
+- `Pool::Tickets`: a code ticket's wrong codes have a pool of their own,
+  50,000 keys by default, so tickets never push out an account's count.
+- `THROTTLE_LEAST_KEYS`: a pool bound under 32 keys is raised to it, so
+  one sign-in's keys always fit.
 
 ### Changed
 
@@ -50,6 +59,10 @@
   hour and up to a day; a passkey and recovery codes still work.
 - `confirm_password` keeps the account's count in the throttle store, like
   the session's, over a rolling 15 minutes.
+- `MemoryThrottle` drops in the new order when a pool is full, one key at
+  a time, and a new key in a full pool costs a few microseconds. A full
+  store takes more memory: about 210 MB with one failure per key, where it
+  was 150 MB. `THROTTLE_ENTRY_BYTES` is 288 now.
 
 ## [0.6.1] - 2026-12-30
 
