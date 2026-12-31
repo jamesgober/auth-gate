@@ -148,7 +148,6 @@ pub(crate) fn open_in(
 const LABEL_ATTEMPT: &[u8] = b"attempt\0";
 const LABEL_STEP_UP: &[u8] = b"step-up\0";
 const LABEL_ACTION: &[u8] = b"action\0";
-const LABEL_CONFIRM: &[u8] = b"confirm\0";
 
 /// The single-use key for code attempt `i` on a challenge.
 pub(crate) fn attempt_key(keys: &GateKeys, once_key: &[u8; 32], i: u8) -> [u8; 32] {
@@ -179,16 +178,6 @@ pub(crate) fn action_context(keys: &GateKeys, session: &[u8; 16], action: &[u8])
     h.finalize()
 }
 
-/// The single-use key for password confirmation `i` of `user` in `period`.
-pub(crate) fn confirm_key(keys: &GateKeys, user: UserId, period: u64, i: u8) -> [u8; 32] {
-    let mut h = mac::Blake3Mac::new(&keys.challenge);
-    h.update(LABEL_CONFIRM);
-    h.update(&user.as_u128().to_be_bytes());
-    h.update(&period.to_be_bytes());
-    h.update(&[i]);
-    h.finalize()
-}
-
 /// Decode a challenge's text form.
 pub(crate) fn from_text(text: &str) -> Option<[u8; RAW_LEN]> {
     let mut raw = [0u8; RAW_LEN];
@@ -202,7 +191,7 @@ mod tests {
 
     #[test]
     fn no_label_is_the_beginning_of_another() {
-        let all = [LABEL_ATTEMPT, LABEL_STEP_UP, LABEL_ACTION, LABEL_CONFIRM];
+        let all = [LABEL_ATTEMPT, LABEL_STEP_UP, LABEL_ACTION];
         for (i, a) in all.iter().enumerate() {
             assert_eq!(a.last(), Some(&0));
             assert_eq!(a.iter().filter(|&&b| b == 0).count(), 1);

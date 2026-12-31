@@ -21,6 +21,8 @@ use crate::{
 };
 
 const VERSION: u8 = 1;
+/// A code ticket: the same layout, so it can never pass for a cookie.
+const TICKET: u8 = 2;
 const HEAD_LEN: usize = 49;
 const RAW_LEN: usize = HEAD_LEN + 16;
 
@@ -61,6 +63,19 @@ pub(crate) fn password_tag(keys: &GateKeys, hash: Option<&PasswordHash>) -> [u8;
     t
 }
 
+/// The same tag for a program's own password version (see
+/// [`Credential`](crate::Credential)). A different label keeps it apart from
+/// tags made from a hash.
+pub(crate) fn version_tag(keys: &GateKeys, version: &[u8]) -> [u8; 8] {
+    let mut h = mac::Blake3Mac::new(&keys.device);
+    h.update(b"version");
+    h.update(version);
+    let full = h.finalize();
+    let mut t = [0u8; 8];
+    t.copy_from_slice(&full[..8]);
+    t
+}
+
 fn tag(keys: &GateKeys, head: &[u8]) -> [u8; 16] {
     let full = mac::blake3_keyed(&keys.device, head);
     let mut t = [0u8; 16];
@@ -74,15 +89,50 @@ pub(crate) fn issue(
     password: [u8; 8],
     now: UnixTime,
 ) -> Result<DeviceToken, AuthError> {
+    seal(keys, VERSION, user, password, now).map(DeviceToken)
+}
+
+/// A code ticket: a right password whose sign-in waits for a code. It says
+/// which account, which password and when, so a password change in between
+/// voids it, and its id counts the codes tried on it.
+pub(crate) fn ticket(
+    keys: &GateKeys,
+    user: UserId,
+    password: [u8; 8],
+    now: UnixTime,
+) -> Result<String, AuthError> {
+    seal(keys, TICKET, user, password, now)
+}
+
+/// The id of a code ticket for `user` and `password`, not older than
+/// `life`; `None` for anything else.
+pub(crate) fn open_ticket(
+    keys: &GateKeys,
+    text: &[u8],
+    user: UserId,
+    password: [u8; 8],
+    life: Duration,
+    now: UnixTime,
+) -> Option<[u8; 16]> {
+    unseal(keys, TICKET, text, user, password, life, now)
+}
+
+fn seal(
+    keys: &GateKeys,
+    version: u8,
+    user: UserId,
+    password: [u8; 8],
+    now: UnixTime,
+) -> Result<String, AuthError> {
     let mut raw = [0u8; RAW_LEN];
-    raw[0] = VERSION;
+    raw[0] = version;
     raw[1..17].copy_from_slice(&user.to_bytes());
     rand::fill(&mut raw[17..33])?;
     raw[33..41].copy_from_slice(&now.as_millis().to_be_bytes());
     raw[41..49].copy_from_slice(&password);
     let t = tag(keys, &raw[..HEAD_LEN]);
     raw[HEAD_LEN..].copy_from_slice(&t);
-    Ok(DeviceToken(codec::b64_encode(&raw)))
+    Ok(codec::b64_encode(&raw))
 }
 
 /// A cookie that checked out for an account: its id, for the browser's own
@@ -102,12 +152,24 @@ pub(crate) fn open(
     password: [u8; 8],
     now: UnixTime,
 ) -> Option<Known> {
+    unseal(keys, VERSION, text, user, password, DEVICE_TTL, now).map(|id| Known { id })
+}
+
+fn unseal(
+    keys: &GateKeys,
+    version: u8,
+    text: &[u8],
+    user: UserId,
+    password: [u8; 8],
+    life: Duration,
+    now: UnixTime,
+) -> Option<[u8; 16]> {
     if text.len() > 2 * RAW_LEN {
         return None;
     }
     let mut raw = [0u8; RAW_LEN];
     codec::b64_decode_into(text, &mut raw)?;
-    if raw[0] != VERSION || !crypt_io::Tag::new(tag(keys, &raw[..HEAD_LEN])).ct_eq(&raw[HEAD_LEN..])
+    if raw[0] != version || !crypt_io::Tag::new(tag(keys, &raw[..HEAD_LEN])).ct_eq(&raw[HEAD_LEN..])
     {
         return None;
     }
@@ -117,10 +179,10 @@ pub(crate) fn open(
     let mut t = [0u8; 8];
     t.copy_from_slice(&raw[33..41]);
     let issued = UnixTime::from_millis(u64::from_be_bytes(t));
-    if now >= issued + DEVICE_TTL {
+    if now >= issued + life {
         return None;
     }
     let mut id = [0u8; 16];
     id.copy_from_slice(&raw[17..33]);
-    Some(Known { id })
+    Some(id)
 }

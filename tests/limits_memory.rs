@@ -58,8 +58,47 @@ fn fill(per_address: u32, homes: u32) -> (usize, usize) {
     (NOW.load(Relaxed) - base, PEAK.load(Relaxed) - base)
 }
 
+/// The code counts and tickets alone, full: an account's code count, its
+/// warning count, and a ticket with `codes` wrong codes each.
+fn fill_codes(codes: u32) -> usize {
+    let base = NOW.load(Relaxed);
+    let s = MemoryThrottle::new();
+    let t = UnixTime::from_secs(1_700_000_000);
+    let hour = Duration::from_secs(3_600);
+    let five = Duration::from_secs(300);
+    for i in 0..50_000 {
+        for _ in 0..codes {
+            s.take(&key(ThrottleKind::Codes, Pool::Codes, i), t, hour, 10)
+                .unwrap();
+            s.take(
+                &key(ThrottleKind::WrongCodes, Pool::Codes, (i + 1) << 20),
+                t,
+                hour,
+                10,
+            )
+            .unwrap();
+            s.take(
+                &key(ThrottleKind::TicketCodes, Pool::Tickets, i),
+                t,
+                five,
+                3,
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(s.len(Pool::Codes), 50_000);
+    assert_eq!(s.len(Pool::Tickets), 50_000);
+    NOW.load(Relaxed) - base
+}
+
 #[test]
 fn full() {
+    for codes in [1, 3] {
+        println!(
+            "codes and tickets full, {codes} wrong codes each: {} MB held",
+            fill_codes(codes) / 1_000_000
+        );
+    }
     for (what, a, h) in [
         ("one failure per key, one home", 1, 1),
         ("five failures per address, five homes", 5, 5),

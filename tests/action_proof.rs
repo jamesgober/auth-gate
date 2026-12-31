@@ -355,3 +355,80 @@ fn a_banned_account_proves_nothing() {
 fn the_algorithm_list_matches_what_registration_accepts() {
     assert_eq!(PASSKEY_ALGORITHMS, &[-8, -7, -257]);
 }
+
+/// A session store that stops answering `use_once` while `down` is set.
+struct Flaky {
+    inner: MemorySessions,
+    down: std::sync::atomic::AtomicBool,
+}
+
+impl SessionStore for Flaky {
+    fn find(&self, digest: &TokenDigest) -> Result<Found, StoreError> {
+        self.inner.find(digest)
+    }
+    fn insert(&self, digest: TokenDigest, record: SessionRecord) -> Result<(), StoreError> {
+        self.inner.insert(digest, record)
+    }
+    fn update(&self, digest: &TokenDigest, record: &SessionRecord) -> Result<bool, StoreError> {
+        self.inner.update(digest, record)
+    }
+    fn end(
+        &self,
+        digest: &TokenDigest,
+        reason: EndReason,
+        at: UnixTime,
+    ) -> Result<Option<SessionRecord>, StoreError> {
+        self.inner.end(digest, reason, at)
+    }
+    fn end_all(&self, user: UserId, reason: EndReason, at: UnixTime) -> Result<u32, StoreError> {
+        self.inner.end_all(user, reason, at)
+    }
+    fn sessions_of(&self, user: UserId) -> Result<Vec<SessionInfo>, StoreError> {
+        self.inner.sessions_of(user)
+    }
+    fn use_once(&self, key: [u8; 32], until: UnixTime, now: UnixTime) -> Result<bool, StoreError> {
+        if self.down.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(StoreError::Unavailable);
+        }
+        self.inner.use_once(key, until, now)
+    }
+}
+
+/// A proof the store couldn't judge gives its place back: a store that is
+/// down for a while never uses up the owner's count.
+#[test]
+fn a_proof_the_store_could_not_judge_costs_nothing() {
+    let flaky = Arc::new(Flaky {
+        inner: MemorySessions::new(),
+        down: std::sync::atomic::AtomicBool::new(false),
+    });
+    let clock = Arc::new(ManualClock::new(UnixTime::from_secs(1_700_000_000)));
+    let signals = Arc::new(MemorySignals::default());
+    let w = World {
+        gate: AuthGate::builder(GateKeys::derive(&[21; 32]).unwrap())
+            .password_policy(PasswordPolicy::insecure_for_tests())
+            .sessions(flaky.clone())
+            .clock(clock.clone())
+            .signals(signals.clone())
+            .build()
+            .unwrap(),
+        clock,
+        signals,
+        rp: RelyingParty::new("example.com", "https://example.com"),
+    };
+    let o = owner(&w, "a@x.io", 1);
+    let mut counter = 0;
+    let mut right = |w: &World| {
+        counter += 1;
+        let ch = w.gate.action_challenge(o.user, session(1), ACTION).unwrap();
+        check(w, &o, session(1), ACTION, &sign(&o, &ch, counter, VERIFIED))
+    };
+    flaky.down.store(true, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..2 * u32::from(ACTION_PROOF_CHECKS) {
+        assert_eq!(right(&w), Err(FailureReason::Unavailable));
+    }
+    flaky
+        .down
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(right(&w), Ok(()), "the count is untouched");
+}

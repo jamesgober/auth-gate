@@ -13,6 +13,63 @@
 
 ---
 
+## [0.6.2] - 2026-12-31
+
+### Before you update
+
+- `check_passkey` (since 0.6.1) and `confirm_password` now count in the
+  throttle store, no longer in the session store. With several nodes and a
+  shared session store, pass one shared `throttle_store` too, or each node
+  counts these on its own.
+- A `ThrottleStore` of your own either never drops a key before its time
+  or drops in the order its docs give: what has expired, then the oldest
+  one-time keys while they fill a quarter of the pool, then the oldest
+  grown keys, where every call with a time renews a key. `MemoryThrottle`
+  does this now.
+
+### Added
+
+- `SignInLimits`: the sign-in limits for a program whose own store checks
+  the password. `check` before a password says whether a code follows
+  (`Steps`). A right password gives the known-browser cookie when it is
+  all, or a `CodeTicket` when a code follows; the cookie then comes with
+  the code, from `check_code` or `check_recovery_code` in a later request.
+  `check_confirm` counts a password asked again in a session. Each try is
+  settled once (`right`, `wrong` or `give_back`; dropped, it counts as
+  wrong). `password_set` knows the browser that set a password and voids
+  the others, and refuses a version that didn't change.
+  `Credential::from_version` stands in for the hash in the known-browser
+  cookie. `AuthGate` runs on it, so both do the same store work.
+- `Pool::Tickets`: a code ticket's wrong codes have a pool of their own,
+  50,000 keys by default, so tickets never push out an account's count.
+- `THROTTLE_LEAST_KEYS`: a pool bound under 32 keys is raised to it, so
+  one sign-in's keys always fit.
+
+### Changed
+
+- A pair (one address on one name) is paused for 15 minutes each time its
+  failures fill its limit, no longer doubling up to a day. The pair's day
+  limit already bounds it, so the checked guesses a day stay the same. For
+  the owner behind the attacker's own address it is better against some
+  paces and worse against others; the README says how. A new
+  `ThrottlePolicy::pair_pause` holds it; `pause` is for addresses.
+- An account's known browsers share one count of codes at sign-in, however
+  many cookies there are. It used to be one count per cookie. Ten wrong
+  codes from one of them now lock the code step for all of them, for an
+  hour and up to a day; a passkey and recovery codes still work.
+- `confirm_password` keeps the account's count in the throttle store, like
+  the session's, over a rolling 15 minutes.
+- `MemoryThrottle` drops in the new order when a pool is full, one key at
+  a time, and a new key in a full pool costs a few microseconds. It takes
+  more memory: the four large pools take about 210 MB full, where they
+  took 150 MB; all seven about 275 MB. `THROTTLE_ENTRY_BYTES` is 288 now.
+
+### Fixed
+
+- When a pool of the throttle store was full, the counts of one sign-in
+  could push each other out and start over. They stay now while codes or
+  passwords are being tried. Update from 0.6.0 and 0.6.1.
+
 ## [0.6.1] - 2026-12-30
 
 ### Changed

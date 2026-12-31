@@ -30,7 +30,7 @@
         <strong>MSRV is 1.85+</strong> (Rust 2024 edition). <code>#![forbid(unsafe_code)]</code>.
     </p>
     <blockquote>
-        <strong>Status: <code>0.6.1</code>, pre-release.</strong> Published on crates.io. The API may still change before 1.0.
+        <strong>Status: <code>0.6.2</code>, pre-release.</strong> Published on crates.io. The API may still change before 1.0.
     </blockquote>
 </div>
 
@@ -77,11 +77,11 @@ match gate.authenticate(&client.token(cookie_value)) {
 
 Guessing stays expensive, and nobody can lock you out of your own account by typing wrong passwords for it. There is no automatic account lock. A browser that signed in to the account before, and a passkey, always get in. On a new browser you may have to wait while somebody is guessing; the tables below say how long.
 
-- **One address and one name:** 5 failures in 15 minutes pause that pair for 15 minutes, doubling up to a day while it goes on. After 20 failures in a day the pair gets one check every 15 minutes instead of being refused. IPv6 counts by /64, and by /48 with 20.
+- **One address and one name:** 5 failures in 15 minutes pause that pair for 15 minutes, each time. After 20 failures in a day the pair gets one check every 15 minutes instead of being refused. IPv6 counts by /64, and by /48 with 20.
 - **One address across every name:** 50 failures in 15 minutes pause the address (200 for an IPv6 /48). A right password from it gives back its own place, never the others'.
 - **The name alone:** after 20 failures in 15 minutes its checks are rationed, never locked. Addresses with fewer than three failures on the name get one check every 30 seconds; the rest share one every 2 minutes. An address the account signed in from before has an allowance of its own of 5 failures in 15 minutes (see Known addresses).
 - **A known browser** (one that signed in to the account before) skips all of that, with an allowance of its own of 5 failures. It shows this with a signed cookie from `device_token`. Past the allowance it signs in the normal way.
-- **Codes at sign-in:** 10 wrong codes in an hour lock the code step for an hour, doubling up to a day, per account. A known browser has its own count. Recovery codes have their own limit of 1,000 an hour, and passkeys still work. A mistyped recovery code can be typed again on the same prompt when the identity store answers `has_recovery_code` (the memory store does); otherwise the person signs in again. Whoever got there knew the password: `SignalKind::WrongCodes` (the third wrong code in an hour) and `SignalKind::CodeStepLocked` should tell the owner to change it.
+- **Codes at sign-in:** 10 wrong codes in an hour lock the code step for an hour, doubling up to a day, per account. The account's known browsers share one count of their own, so somebody with only the password can't lock them out of this step. Ten wrong codes from any one of them lock it for all of them, for an hour and up to a day when it goes on; a passkey and recovery codes still work. Recovery codes have their own limit of 1,000 an hour, and passkeys still work. A mistyped recovery code can be typed again on the same prompt when the identity store answers `has_recovery_code` (the memory store does); otherwise the person signs in again. Whoever got there knew the password: `SignalKind::WrongCodes` (the third wrong code in an hour) and `SignalKind::CodeStepLocked` should tell the owner to change it.
 - Every refusal shows the same message, right password or not: "That didn't work. If you're sure, wait a minute or use a browser you've signed in with before."
 
 ```rust
@@ -101,7 +101,7 @@ if let SignIn::Verified(proof) = gate.sign_in(name, password, &client) {
 
 `change_password` and `confirm_password` also return a known-browser cookie, so the browser that changed the password, or that confirmed it once while signed in, stays known. A password change voids every other one. Call `change_password` only after a proof of identity (the old password, or the link from a reset email), never from a bare session. Ask for the password again with `confirm_password` only in a session you'd otherwise trust, and only for a session id you checked is real: it gives that session a cookie. Each session gets 10 wrong tries in its life, on top of the account's 10 per 15 minutes; after that the person signs in again.
 
-**Say whether the address is real.** The default is `PeerTrust::Unknown`: the limits by address are off, because behind a proxy everybody has the proxy's address. With `PeerTrust::Unknown` there's only one bucket, so one stranger takes every place from an owner on a new browser, and a name gets about 2,900 checked guesses a day. A browser that signed in before and a passkey still get in, and no address is remembered. The gate reports `SignalKind::AddressesNotTrusted` once when it is built, and `peer_trust()` says how it runs. With `PeerTrust::Real` and nearly every request from one address, it reports `SignalKind::AddressShared`, and an address it can't use (none, `0.0.0.0`, loopback) reports `AddressesNotTrusted` once: check the proxy settings. Say `Real` behind a proxy by mistake and one stranger with 50 wrong passwords pauses the proxy's address, and with it every new browser on the site. If the address comes from a header your proxy sets, the proxy must overwrite that header: a client can send it too, and would then pick its own address.
+**Say whether the address is real.** The default is `PeerTrust::Unknown`: the limits by address are off, because behind a proxy everybody has the proxy's address. With `PeerTrust::Unknown` there's only one bucket, so one stranger takes every place from an owner on a new browser, and a name gets about 2,900 checked guesses a day. A browser that signed in before and a passkey still get in, and no address is remembered. The gate reports `SignalKind::AddressesNotTrusted` once when it is built, and `peer_trust()` says how it runs. With `PeerTrust::Real` and nearly every request from one address, it reports `SignalKind::AddressShared`, and an address it can't use (none, `0.0.0.0`, loopback) reports `AddressesNotTrusted` once: check the proxy settings. Such an address counts as no address, so everybody behind it shares one ration, as with `Unknown`. That is what you get when you try a program on one PC, or when the proxy setting is missing. Say `Real` behind a proxy by mistake and one stranger with 50 wrong passwords pauses the proxy's address, and with it every new browser on the site. If the address comes from a header your proxy sets, the proxy must overwrite that header: a client can send it too, and would then pick its own address.
 
 Checked guesses against one account in a day, with the defaults and an attacker who knows the rules and paces itself (from `tests/limits_day.rs` and `tests/limits_day_more.rs`, on a simulated clock; the worse figure of the two):
 
@@ -124,7 +124,7 @@ How long the owner waits on a new browser at a new address, trying once a minute
 | 100 | about 2.5 hours | about 85 minutes |
 | 1,000 | all day | all day |
 
-One attacker behind the owner's own address (the same home, office or mobile network) gets about 500 checked guesses a day. On a new browser there, the owner can be held out for as long as the attack goes on, and at an address the account signed in from before as well: the gate can't tell the two apart. The ways in are a browser that signed in before, a passkey, or another connection, such as a phone's mobile data.
+One attacker behind the owner's own address (the same home, office or mobile network) gets about 500 checked guesses a day. On a new browser there, the owner can be held out for as long as the attack goes on, and at an address the account signed in from before as well: the gate can't tell the two apart. The ways in are a browser that signed in before, a passkey, or another connection, such as a phone's mobile data. How long the owner waits there depends on how the attacker paces itself: at an address the account hasn't signed in from it can be most of a day, at an address it has a few minutes.
 
 ### Known addresses
 
@@ -133,6 +133,52 @@ After a complete sign-in, every factor passed, the gate remembers the address fo
 They are personal data, and so is the known-browser cookie: it names the account in readable form and stays for a year, after sign-out too, so a shared computer keeps it. The store keeps only keyed digests, never the address. Call `forget_known_addresses(user)` when you delete an account.
 
 The limits don't make a refused sign-in cheap: each still costs a full Argon2id check, so that a refusal looks like any other failure. A flood of sign-ins is a CPU problem; put a rate limit in front of the login page. A shared `ThrottleStore` gets about 10 calls per sign-in, one after another, so give each a short timeout. `CodeStepLocked` can also come from the owner's own typos: the mail it sends should say "if this wasn't you".
+
+### Checking passwords yourself
+
+Whoever can use the gate should. A program whose own database checks the password, and so never hands out a hash, can still have these limits with `SignInLimits`. The gate runs on it, so both run the same code. Ask before each check, say whether a code follows the password, and settle the answer once:
+
+```rust
+use auth_gate::{Credential, Passed, SignInLimits, Steps};
+
+let limits = SignInLimits::builder(keys)
+    .peer_trust(PeerTrust::Real)
+    .throttle_store(shared_store)
+    .build()?;
+
+// A value you change with every new password and keep with it; a counter is fine.
+let cred = Credential::from_version(&password_version.to_be_bytes());
+let steps = if has_code_step { Steps::PasswordThenCode } else { Steps::Password };
+match limits.check(name, user_id, Some(&cred), steps, &client) {
+    Ok(attempt) if db_checks_password(name, password) => match attempt.right()? {
+        Passed::In(cookie) => { /* signed in: set the known-browser cookie */ }
+        Passed::Code(ticket) => { /* ask for the code; keep ticket.as_str() with the sign-in */ }
+    },
+    Ok(attempt) => attempt.wrong(),
+    Err(_) => { /* hash a dummy value all the same, then show FAILURE_MESSAGE */ }
+}
+```
+
+The code comes in the next request, with the ticket and the account's credential as it is then:
+
+```rust
+let tried = if looks_like_a_recovery_code(code) {
+    limits.check_recovery_code(user_id, &ticket, &cred, &client)
+} else {
+    limits.check_code(user_id, &ticket, &cred, &client)
+};
+match tried {
+    Ok(attempt) if db_checks_code(user_id, code) => {
+        let cookie = attempt.right()?; // signed in, with the known-browser cookie
+    }
+    Ok(attempt) => attempt.wrong(),
+    Err(_) => { /* FAILURE_MESSAGE; a bad or old ticket means: sign in again */ }
+}
+```
+
+The known-browser cookie comes only after every step. A cookie straight after the password would give somebody who has the password a known browser, and with it codes of its own, so say `Steps::PasswordThenCode` for every account with a code step. A code is checked only with a ticket from a right password in the last 5 minutes, at most 3 wrong ones a ticket, and a new password voids the ticket. Forget the ticket once a code was right. The account's codes are counted together, with one count of their own for all its known browsers, however many cookies there are. Choose `check_recovery_code` by the shape of the code, never because the form says so: recovery codes have a count of 1,000 an hour, since each works once and they are long. Refusing an authenticator code that was used before is your part.
+
+Pass `None` as the user for a name without an account: it is counted the same way. A try dropped without an answer counts as wrong; `give_back` is for a store error or a right password on an account that may not sign in. Every refusal, and every name without an account, should still cost one full password hash against a dummy value, so a refusal looks and takes like a wrong password. `check_confirm` counts a password asked again in a session. `password_set` gives the browser that set a new password its cookie and voids the others, so the version must change with the password: it refuses an empty one, or the same as the old. Pass `None` as the old one only for an account's first password. The limits send their own signals; `SignInFailed`, `FactorFailed` and `SignInBlocked` for a banned account are yours to send.
 
 ## A passkey before a dangerous action
 

@@ -79,7 +79,7 @@ fn one_stranger_never_holds_the_owner_out() {
 }
 
 #[test]
-fn a_pair_pause_doubles() {
+fn a_pair_pause_does_not_double() {
     let w = world();
     account(&w, "a@x.io");
     let stranger = from("203.0.113.66");
@@ -103,10 +103,10 @@ fn a_pair_pause_doubles() {
     w.clock.advance(Duration::from_secs(15 * 60));
     let mut second = fails(6);
     assert_eq!(second.pop(), Some(Some(FailureReason::Throttled)));
-    // The second pause is 30 minutes.
-    w.clock.advance(Duration::from_secs(15 * 60));
+    // The second pause is 15 minutes too: the pair's day limit bounds it.
+    w.clock.advance(Duration::from_secs(14 * 60));
     assert_eq!(fails(1), [Some(FailureReason::Throttled)]);
-    w.clock.advance(Duration::from_secs(15 * 60));
+    w.clock.advance(Duration::from_secs(60));
     assert_eq!(fails(1), [Some(FailureReason::WrongPassword)]);
 }
 

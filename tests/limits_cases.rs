@@ -1040,3 +1040,36 @@ fn a_password_change_says_when_the_sessions_are_still_there() {
     assert!(signed_in("third password 3"));
     assert_eq!(gate.sign_out_everywhere(user).unwrap(), 2);
 }
+
+/// A pair that fills its places again and again waits the same pause each
+/// time: its day limit already bounds it, so the pause doesn't grow, and an
+/// owner behind the same address isn't held out longer and longer.
+#[test]
+fn a_pair_pause_stays_the_same_length() {
+    let w = world();
+    account(&w, "a@x.io");
+    let here = from("198.51.100.7");
+    let mut gaps = Vec::new();
+    for _ in 0..3 {
+        // Wrong passwords until the pair is paused.
+        let mut sent = 0;
+        while reason(w.gate.sign_in("a@x.io", "guess", &here)) == Some(FailureReason::WrongPassword)
+        {
+            sent += 1;
+            assert!(sent <= 10, "never paused");
+        }
+        // Once a minute until the pair takes a try again.
+        let mut waited = 0u64;
+        loop {
+            w.clock.advance(Duration::from_secs(60));
+            waited += 1;
+            assert!(waited < 24 * 60, "held out all day");
+            if reason(w.gate.sign_in("a@x.io", "guess", &here)) != Some(FailureReason::Throttled) {
+                break;
+            }
+        }
+        gaps.push(waited);
+    }
+    println!("pair pauses, minutes: {gaps:?}");
+    assert!(gaps.iter().all(|&g| g <= 16), "{gaps:?}");
+}

@@ -410,7 +410,7 @@ fn attacker_at_the_owners_address_spread() {
 #[cfg_attr(debug_assertions, ignore = "slow in debug builds: run with --release")]
 fn a_slow_attacker_at_the_owners_address() {
     for known in [false, true] {
-        for gap in [10u64, 60] {
+        for gap in [7u64, 10, 11, 13, 60] {
             let mut w: Vec<u64> = (0..20u64)
                 .map(|seed| {
                     let s = sim(PeerTrust::Real);

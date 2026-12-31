@@ -95,6 +95,7 @@ mod error;
 mod gate;
 mod id;
 mod keys;
+mod limits;
 mod memory;
 mod otp;
 mod passkey;
@@ -122,6 +123,10 @@ pub use crate::{
     },
     id::{Identifier, MAX_IDENTIFIER_LEN, SessionId, UserId},
     keys::{GateKeys, KeyRole, MIN_MASTER_LEN, TokenKeys},
+    limits::{
+        CodeTicket, CodeTry, ConfirmTry, Credential, Passed, Refused, SignInLimits,
+        SignInLimitsBuilder, Steps, Try,
+    },
     memory::{MemoryIdentities, MemorySessions},
     otp::{
         RECOVERY_CODES, RecoveryDigest, TOTP_DIGITS, TOTP_SECRET_LEN, TOTP_WINDOW, TotpSecret,
@@ -138,8 +143,8 @@ pub use crate::{
     },
     store::{Account, Found, IdentityStore, NewAccount, SessionStore, TotpState},
     throttle::{
-        Backoff, Limit, MemoryThrottle, PeerTrust, Place, Pool, THROTTLE_ENTRY_BYTES, Take,
-        ThrottleKey, ThrottleKind, ThrottlePolicy, ThrottleStore,
+        Backoff, Limit, MemoryThrottle, PeerTrust, Place, Pool, THROTTLE_ENTRY_BYTES,
+        THROTTLE_LEAST_KEYS, Take, ThrottleKey, ThrottleKind, ThrottlePolicy, ThrottleStore,
     },
     time::{Clock, ManualClock, SystemClock, UnixTime},
     token::{
