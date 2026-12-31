@@ -47,7 +47,11 @@ pub enum PeerTrust {
     /// that signed in before and a passkey still get in.
     #[default]
     Unknown,
-    /// The address is the client's own. Every limit is on.
+    /// The address is the client's own. Every limit is on. Said by mistake
+    /// behind a proxy, one stranger with 50 wrong passwords pauses the
+    /// proxy's address and with it every new browser. An address taken from
+    /// a header must come from a proxy that overwrites the header, or a
+    /// client picks its own.
     Real,
 }
 
@@ -636,7 +640,9 @@ impl MemoryThrottle {
     /// 360 MB with fifty failures per address (see
     /// [`THROTTLE_ENTRY_BYTES`]). A pool fills only under a large attack or
     /// on a very large site; set smaller caps with
-    /// [`with_caps`](Self::with_caps) and [`cap`](Self::cap).
+    /// [`with_caps`](Self::with_caps) and [`cap`](Self::cap). A new key in a
+    /// full pool costs about 0.1 ms on average: room is made a batch at a
+    /// time.
     #[must_use]
     pub fn new() -> Self {
         Self::with_caps(100_000, 200_000, 100_000, 200_000).cap(Pool::Codes, 50_000)
