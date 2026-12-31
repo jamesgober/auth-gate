@@ -396,8 +396,8 @@ fn a_forgotten_user_or_credential_is_loud() {
 
 // ------------------------------------------------------ an old try's time
 
-/// A check that ends long after it began (a slow database, a queue) writes
-/// with the time it began.
+/// A check that ends long after it began (a slow database, a queue) doesn't
+/// shorten the pressure the guesses meanwhile built up.
 #[test]
 fn a_slow_check_does_not_shorten_what_others_wrote() {
     for slow in [30u64, 61, 300, 840] {
@@ -461,9 +461,7 @@ fn a_slow_check_does_not_shorten_what_others_wrote() {
             w.clock.advance(Duration::from_secs(60));
         }
         println!("a try open for {slow} s: the name's pressure lasts {left} more minutes");
-        if slow <= 61 {
-            assert!(left >= 14, "{left}");
-        }
+        assert!(left >= 14, "{slow} s: {left}");
     }
 }
 

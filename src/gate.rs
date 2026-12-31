@@ -968,9 +968,9 @@ impl AuthGate {
             attempt.wrong();
             failed(FailureReason::WrongCode)
         };
-        // Counted before it is checked: per account, or per known browser,
-        // which has its own count, so a stranger who has the password can't
-        // lock the owner's browser out of this step.
+        // Counted before it is checked: per account, with one count of
+        // their own for all its known browsers, so a stranger who has only
+        // the password can't lock the owner's browsers out of this step.
         let recovery = otp::is_recovery_shape(code);
         let device = self.known(&account, p, now);
         let attempt = match self.lim.admit_code(user, device, recovery, p, now) {

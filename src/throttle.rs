@@ -123,8 +123,7 @@ pub struct ThrottlePolicy {
     /// How long a pair (an address on one name) is paused when its failures
     /// fill its limit. Default 15 minutes each time: the pair's day limit
     /// ([`pair_day`](Self::pair_day)) already bounds it, so the pause
-    /// doesn't grow and somebody behind the same address isn't held out
-    /// longer and longer.
+    /// doesn't grow.
     pub pair_pause: Backoff,
     /// Failures on one name, from anywhere, before checks on it are
     /// rationed. Default 20 in 15 minutes. The name stays under pressure
@@ -162,8 +161,9 @@ pub struct ThrottlePolicy {
     /// Failures one known browser may have on its account before it signs
     /// in the normal way. Default 5 in 15 minutes, paused like an address.
     pub device: Limit,
-    /// Wrong authenticator codes at sign-in, per account (or per known
-    /// browser, which has its own). Default 10 in an hour.
+    /// Wrong authenticator codes at sign-in, per account, with one count of
+    /// their own for all the account's known browsers. Default 10 in an
+    /// hour.
     pub codes: Limit,
     /// How long the code step stays locked past [`codes`](Self::codes).
     /// Default an hour, doubling up to a day. Recovery codes and passkeys
@@ -307,7 +307,8 @@ pub enum Pool {
     ///
     /// Size it for the accounts with an authenticator that sign in within
     /// an hour, plus the sessions that confirm a password within their
-    /// life. When it is full, a count that was pushed out starts over, and
+    /// life, plus the sign-ins with a code step in the last 5 minutes: each
+    /// keeps a small entry for its code ticket. When it is full, a count that was pushed out starts over, and
     /// [`ThrottleStore::crowded`] says so; a session whose confirmations
     /// were all right holds no places and goes first.
     Codes,
@@ -1695,8 +1696,9 @@ impl Limits {
     }
 
     /// Decide whether a code at sign-in may be checked. Authenticator codes
-    /// count per account, or per known browser, which has its own count;
-    /// when wrong codes fill the count the code step locks, doubling.
+    /// count per account, with one count of their own for all the account's
+    /// known browsers; when wrong codes fill a count the code step locks for
+    /// it, doubling.
     /// Recovery codes have a count of their own and never lock.
     pub(crate) fn admit_code(
         &self,

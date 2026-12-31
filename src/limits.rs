@@ -337,7 +337,9 @@ pub enum Passed {
 /// hidden field in the code form, or the sign-in's own state) and hand it
 /// to [`SignInLimits::check_code`] with the code. It opens nothing by itself:
 /// it only lets a code be checked, at most [`CODE_ATTEMPTS`](crate::CODE_ATTEMPTS)
-/// wrong ones, and a new password voids it.
+/// wrong ones, and a new password voids it. Forget it once a code was right:
+/// it lasts its 5 minutes either way, and while it does it lets more codes
+/// be checked.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CodeTicket(String);
 
@@ -667,7 +669,9 @@ impl SignInLimits {
     /// address of the account is void from now on, and the browser and
     /// address in `p` are known at once. Returns the cookie for that
     /// browser. Only a new version voids anything, so the version must
-    /// change with the password.
+    /// change with the password. Pass `None` only for an account's first
+    /// password: with `None` there is no old version to compare, so a
+    /// changed password with an unchanged version can't be noticed.
     ///
     /// # Errors
     ///

@@ -97,7 +97,8 @@ pub enum SignalKind {
     FactorFailed,
     /// A second-factor code or challenge used twice.
     FactorReplayed,
-    /// The code step at sign-in locked for an account (or a known browser)
+    /// The code step at sign-in locked for an account (or for its known
+    /// browsers together)
     /// after too many wrong codes. Whoever got there knew the password:
     /// tell the owner "somebody has your password, change it".
     CodeStepLocked,
