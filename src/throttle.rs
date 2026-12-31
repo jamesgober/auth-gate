@@ -117,10 +117,15 @@ pub struct ThrottlePolicy {
     /// ([`slow_every`](Self::slow_every)), so somebody behind the same
     /// address still gets in. Default 20 a day.
     pub pair_day: Limit,
-    /// How long an address or a pair is paused when its failures fill its
-    /// limit. Default 15 minutes, doubling up to a day, forgotten after a
-    /// day.
+    /// How long an address is paused when its failures fill its limit.
+    /// Default 15 minutes, doubling up to a day, forgotten after a day.
     pub pause: Backoff,
+    /// How long a pair (an address on one name) is paused when its failures
+    /// fill its limit. Default 15 minutes each time: the pair's day limit
+    /// ([`pair_day`](Self::pair_day)) already bounds it, so the pause
+    /// doesn't grow and somebody behind the same address isn't held out
+    /// longer and longer.
+    pub pair_pause: Backoff,
     /// Failures on one name, from anywhere, before checks on it are
     /// rationed. Default 20 in 15 minutes. The name stays under pressure
     /// while failures go on, and never locks.
@@ -185,6 +190,11 @@ impl Default for ThrottlePolicy {
             pair_wide: Limit::new(20, 15 * MINUTE),
             pair_day: Limit::new(20, DAY),
             pause,
+            pair_pause: Backoff {
+                first: 15 * MINUTE,
+                most: 15 * MINUTE,
+                forget_after: DAY,
+            },
             pressure: Limit::new(20, 15 * MINUTE),
             clean_every: Duration::from_secs(30),
             dirty_every: 2 * MINUTE,
@@ -263,6 +273,8 @@ pub enum ThrottleKind {
     /// Wrong passwords in one signed-in session, for `confirm_password`
     /// (places; a right one gives its place back).
     SessionConfirms,
+    /// Password confirmations of one account, right or wrong (places).
+    Confirms,
 }
 
 /// Which bounded map a key lives in, so keys that anybody can make up never
@@ -1482,7 +1494,11 @@ impl Limits {
                             // Only finished failures pause; checks still
                             // running (people signing in together) don't.
                             if settled >= limit.failures {
-                                s.pause(k, now, &p.pause)?;
+                                let pause = match k.kind() {
+                                    ThrottleKind::Pair | ThrottleKind::PairWide => &p.pair_pause,
+                                    _ => &p.pause,
+                                };
+                                s.pause(k, now, pause)?;
                                 report(SignalKind::SourcePaused, 80);
                             }
                             outcome = Counted::Shut;
@@ -1761,6 +1777,27 @@ impl Limits {
             Pool::Codes,
             Some(Subject::Account(user)),
             session,
+        );
+        self.take_place(&k, window, limit, now)
+    }
+
+    /// A place for a password confirmation of `user` across its sessions,
+    /// or `None` past `limit` in `window`. Settle it once the password was
+    /// judged, right or wrong; give it back otherwise.
+    pub(crate) fn admit_account_confirm(
+        &self,
+        keys: &GateKeys,
+        user: UserId,
+        window: Duration,
+        limit: u32,
+        now: UnixTime,
+    ) -> Result<Option<(ThrottleKey, Place)>, StoreError> {
+        let k = key(
+            keys,
+            ThrottleKind::Confirms,
+            Pool::Accounts,
+            Some(Subject::Account(user)),
+            &[],
         );
         self.take_place(&k, window, limit, now)
     }

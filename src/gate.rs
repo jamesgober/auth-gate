@@ -11,19 +11,17 @@ use crate::{
     error::{AuthError, StoreError},
     id::{Identifier, SessionId, UserId},
     keys::GateKeys,
+    limits::{CodeTry, Credential, SignInLimits},
     memory::{MemoryIdentities, MemorySessions},
     otp::{self, TotpSecret},
     passkey::{self, Assertion, PasskeyError, RelyingParty},
     password::{Hasher, PasswordHash, PasswordPolicy},
     record::{Bindings, EndReason, Payload, SessionInfo, SessionRecord},
-    signal::{MemorySignals, Signal, SignalKind, SignalSink},
+    signal::{SignalKind, SignalSink},
     standing::{Standing, StandingClass, StandingSnapshot},
     store::{Account, Found, IdentityStore, NewAccount, SessionStore, TotpState},
-    throttle::{
-        CodeAdmission, Limits, MemoryThrottle, PeerTrust, Subject, ThrottleKey, ThrottlePolicy,
-        ThrottleStore,
-    },
-    time::{Clock, SystemClock, UnixTime},
+    throttle::{PeerTrust, ThrottlePolicy, ThrottleStore},
+    time::{Clock, UnixTime},
     token::{self, SessionToken, TokenCheck, TokenDigest},
     webauthn::Ceremony,
 };
@@ -81,9 +79,6 @@ pub const CODE_ATTEMPTS: u8 = 3;
 /// the next period; it never locks the account.
 pub const STEP_UP_CHECKS: u8 = 10;
 
-/// Wrong passwords one session gets in its life for `confirm_password`.
-const SESSION_CONFIRMS: u8 = 10;
-
 /// The period [`STEP_UP_CHECKS`] counts in.
 pub const STEP_UP_PERIOD: Duration = Duration::from_secs(15 * 60);
 
@@ -100,9 +95,9 @@ pub const ACTION_PROOF_CHECKS: u8 = 10;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Presented<'a> {
     token: Option<&'a [u8]>,
-    peer: Option<IpAddr>,
+    pub(crate) peer: Option<IpAddr>,
     user_agent: Option<&'a [u8]>,
-    device: Option<&'a [u8]>,
+    pub(crate) device: Option<&'a [u8]>,
 }
 
 impl<'a> Presented<'a> {
@@ -406,7 +401,7 @@ impl AuthGateBuilder {
     }
 
     /// Where signals go: the security bridge. Default: a
-    /// [`MemorySignals`] ring, so nothing is dropped silently; a deployed
+    /// [`MemorySignals`](crate::MemorySignals) ring, so nothing is dropped silently; a deployed
     /// gate is always wired to the bridge.
     pub fn signals(mut self, sink: Arc<dyn SignalSink>) -> Self {
         self.signals = Some(sink);
@@ -438,7 +433,7 @@ impl AuthGateBuilder {
     }
 
     /// Where the sign-in limits are counted. Default: a new
-    /// [`MemoryThrottle`]. A program on more than one node passes one
+    /// [`MemoryThrottle`](crate::MemoryThrottle). A program on more than one node passes one
     /// shared store, or each node counts on its own.
     pub fn throttle_store(mut self, store: Arc<dyn ThrottleStore>) -> Self {
         self.throttle = Some(store);
@@ -467,38 +462,30 @@ impl AuthGateBuilder {
     /// password hasher.
     pub fn build(self) -> Result<AuthGate, AuthError> {
         let hasher = Hasher::new(self.password, *self.keys.pepper)?;
+        let mut lim = SignInLimits::builder(self.keys)
+            .throttle_policy(self.limits)
+            .peer_trust(self.trust)
+            .session_life(self.session.absolute);
+        if let Some(store) = self.throttle {
+            lim = lim.throttle_store(store);
+        }
+        if let Some(sink) = self.signals {
+            lim = lim.signals(sink);
+        }
+        if let Some(clock) = self.clock {
+            lim = lim.clock(clock);
+        }
         let gate = AuthGate {
             hasher,
-            keys: self.keys,
             identities: self
                 .identities
                 .unwrap_or_else(|| Arc::new(MemoryIdentities::new())),
             sessions: self
                 .sessions
                 .unwrap_or_else(|| Arc::new(MemorySessions::new())),
-            signals: self
-                .signals
-                .unwrap_or_else(|| Arc::new(MemorySignals::default())),
-            clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
             session: self.session,
-            limits: Limits::new(
-                self.throttle
-                    .unwrap_or_else(|| Arc::new(MemoryThrottle::new())),
-                self.limits,
-                self.trust,
-            ),
+            lim: lim.build()?,
         };
-        if gate.limits.trust == PeerTrust::Unknown {
-            let now = gate.clock.now();
-            gate.report(
-                SignalKind::AddressesNotTrusted,
-                100,
-                &Presented::new(),
-                None,
-                None,
-                now,
-            );
-        }
         Ok(gate)
     }
 }
@@ -535,22 +522,21 @@ pub const CHALLENGE_TTL: Duration = Duration::from_secs(5 * 60);
 /// # Ok::<(), auth_gate::AuthError>(())
 /// ```
 pub struct AuthGate {
-    keys: GateKeys,
     hasher: Hasher,
     identities: Arc<dyn IdentityStore>,
     sessions: Arc<dyn SessionStore>,
-    signals: Arc<dyn SignalSink>,
-    clock: Arc<dyn Clock>,
     session: SessionPolicy,
-    limits: Limits,
+    /// The keys, clock, signals and sign-in limits: the same code a program
+    /// with its own password check runs.
+    lim: SignInLimits,
 }
 
 impl fmt::Debug for AuthGate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthGate")
             .field("session", &self.session)
-            .field("limits", &self.limits.policy)
-            .field("peer_trust", &self.limits.trust)
+            .field("limits", &self.lim.limits.policy)
+            .field("peer_trust", &self.lim.limits.trust)
             .finish_non_exhaustive()
     }
 }
@@ -575,13 +561,13 @@ impl AuthGate {
     /// The clock's now.
     #[must_use]
     pub fn now(&self) -> UnixTime {
-        self.clock.now()
+        self.lim.clock.now()
     }
 
     /// The keys (for the CSRF key).
     #[must_use]
     pub fn keys(&self) -> &GateKeys {
-        &self.keys
+        &self.lim.keys
     }
 
     /// The identity store.
@@ -605,14 +591,14 @@ impl AuthGate {
     /// The sign-in limits.
     #[must_use]
     pub fn throttle_policy(&self) -> &ThrottlePolicy {
-        &self.limits.policy
+        &self.lim.limits.policy
     }
 
     /// Whether the gate counts by client address: [`PeerTrust::Real`], or
     /// [`PeerTrust::Unknown`] with the limits by address off.
     #[must_use]
     pub fn peer_trust(&self) -> PeerTrust {
-        self.limits.trust
+        self.lim.limits.trust
     }
 
     /// The known-browser cookie for a sign-in that just passed: give it to
@@ -625,18 +611,17 @@ impl AuthGate {
     /// [`AuthError::Random`].
     pub fn device_token(&self, verified: &Verified) -> Result<DeviceToken, AuthError> {
         device::issue(
-            &self.keys,
+            &self.lim.keys,
             verified.user,
             verified.password,
-            self.clock.now(),
+            self.lim.clock.now(),
         )
     }
 
     /// The presented known-browser cookie, when it checks out for `account`.
     fn known(&self, account: &Account, p: &Presented<'_>, now: UnixTime) -> Option<Known> {
-        let text = p.device?;
-        let tag = device::password_tag(&self.keys, account.password.as_ref());
-        device::open(&self.keys, text, account.user, tag, now)
+        let tag = device::password_tag(&self.lim.keys, account.password.as_ref());
+        self.lim.known(account.user, &Credential::tag(tag), p, now)
     }
 
     /// A complete sign-in, every factor passed: the address is remembered
@@ -648,9 +633,10 @@ impl AuthGate {
         p: &Presented<'_>,
         now: UnixTime,
     ) -> Verified {
-        let password = device::password_tag(&self.keys, account.password.as_ref());
-        self.limits
-            .remember(&self.keys, account.user, password, p.peer, now);
+        let password = device::password_tag(&self.lim.keys, account.password.as_ref());
+        self.lim
+            .limits
+            .remember(&self.lim.keys, account.user, password, p.peer, now);
         Verified {
             user: account.user,
             factor_at,
@@ -668,7 +654,7 @@ impl AuthGate {
     ///
     /// [`AuthError::Store`].
     pub fn forget_known_addresses(&self, user: UserId) -> Result<(), AuthError> {
-        Ok(self.limits.forget(&self.keys, user)?)
+        Ok(self.lim.limits.forget(&self.lim.keys, user)?)
     }
 
     fn report(
@@ -680,18 +666,11 @@ impl AuthGate {
         session: Option<SessionId>,
         at: UnixTime,
     ) {
-        self.signals.signal(&Signal {
-            kind,
-            confidence,
-            source: p.peer,
-            user,
-            session,
-            at,
-        });
+        self.lim.report(kind, confidence, p, user, session, at);
     }
 
     fn bindings(&self, user: UserId, p: &Presented<'_>) -> Bindings {
-        Bindings::compute(&self.keys.binding, user, p.peer, p.user_agent)
+        Bindings::compute(&self.lim.keys.binding, user, p.peer, p.user_agent)
     }
 
     // ------------------------------------------------------------ request
@@ -703,12 +682,12 @@ impl AuthGate {
         let Some(raw) = p.token else {
             return Authentication::Guest(Guest::NoCredential);
         };
-        let now = self.clock.now();
+        let now = self.lim.clock.now();
         let invalid = |kind: SignalKind, confidence: u8, user, session| {
             self.report(kind, confidence, p, user, session, now);
             Authentication::Guest(Guest::Invalid(kind))
         };
-        let digest = match token::check(&self.keys, raw) {
+        let digest = match token::check(&self.lim.keys, raw) {
             TokenCheck::Valid(d) => d,
             TokenCheck::Malformed | TokenCheck::UnknownKey => {
                 return invalid(SignalKind::MalformedToken, 50, None, None);
@@ -840,7 +819,7 @@ impl AuthGate {
     /// connection-serving thread.
     #[must_use]
     pub fn sign_in(&self, identifier: &str, password: &str, p: &Presented<'_>) -> SignIn {
-        let now = self.clock.now();
+        let now = self.lim.clock.now();
         let Ok(id) = Identifier::new(identifier) else {
             let _ = self.hasher.dummy_check();
             return failed(FailureReason::InvalidInput);
@@ -854,44 +833,28 @@ impl AuthGate {
             }
         };
         let user = account.as_ref().map(|a| a.user);
-        let subject = account
-            .as_ref()
-            .map_or(Subject::Unknown(&id), |a| Subject::Account(a.user));
         let device = account.as_ref().and_then(|a| self.known(a, p, now));
         let password_tag = account
             .as_ref()
-            .map(|a| device::password_tag(&self.keys, a.password.as_ref()));
-        let report = |kind, confidence| self.report(kind, confidence, p, user, None, now);
+            .map(|a| device::password_tag(&self.lim.keys, a.password.as_ref()));
         // Places are taken before the check, the same way for names with
         // and without an account.
-        let ticket = match self.limits.admit(
-            &self.keys,
-            subject,
-            password_tag,
-            device,
-            p.peer,
-            now,
-            &report,
-        ) {
-            Ok(Some(t)) => t,
-            Ok(None) => {
+        let attempt = match self.lim.admit(&id, user, password_tag, device, p, now) {
+            Ok(a) => a,
+            Err(r) => {
                 let _ = self.hasher.dummy_check();
-                return failed(FailureReason::Throttled);
-            }
-            Err(_) => {
-                let _ = self.hasher.dummy_check();
-                return failed(FailureReason::Unavailable);
+                return failed(r.reason());
             }
         };
         let Some(account) = account else {
             let _ = self.hasher.dummy_check();
             self.report(SignalKind::SignInUnknown, 50, p, None, None, now);
-            self.limits.failed(ticket, now);
+            attempt.wrong();
             return failed(FailureReason::UnknownAccount);
         };
         let Some(hash) = account.password.clone() else {
             let _ = self.hasher.dummy_check();
-            self.limits.failed(ticket, now);
+            attempt.wrong();
             return failed(FailureReason::NoPassword);
         };
         // The hash is checked even for blocked accounts, so timing does not
@@ -899,9 +862,9 @@ impl AuthGate {
         let ok = self.hasher.check(&hash, password.as_bytes());
         if blocked(&account, now) {
             if ok {
-                self.limits.release(ticket);
+                attempt.give_back();
             } else {
-                self.limits.failed(ticket, now);
+                attempt.wrong();
             }
             self.report(SignalKind::SignInBlocked, 90, p, user, None, now);
             let reason = if account.standing.ends_sessions(now) {
@@ -913,10 +876,12 @@ impl AuthGate {
         }
         if !ok {
             self.report(SignalKind::SignInFailed, 70, p, user, None, now);
-            self.limits.failed(ticket, now);
+            attempt.wrong();
             return failed(FailureReason::WrongPassword);
         }
-        self.limits.succeeded(ticket);
+        // The address and the cookie come with `complete`, once every step
+        // passed.
+        let _ = attempt.password_right();
         let mut account = account;
         if self.hasher.needs_rehash(&hash) {
             // The new hash is the one the cookie and the remembered address
@@ -941,7 +906,7 @@ impl AuthGate {
             return SignIn::Verified(self.complete(account, None, p, now));
         }
         match challenge::issue(
-            &self.keys,
+            &self.lim.keys,
             Purpose::SecondFactor,
             Some(account.user),
             now + CHALLENGE_TTL,
@@ -956,9 +921,9 @@ impl AuthGate {
     /// challenge and each code works once.
     #[must_use]
     pub fn second_factor(&self, challenge_text: &str, code: &str, p: &Presented<'_>) -> SignIn {
-        let now = self.clock.now();
+        let now = self.lim.clock.now();
         let opened = challenge::from_text(challenge_text)
-            .and_then(|raw| challenge::open(&self.keys, &raw, Purpose::SecondFactor, now));
+            .and_then(|raw| challenge::open(&self.lim.keys, &raw, Purpose::SecondFactor, now));
         let Some(opened) = opened else {
             self.report(SignalKind::FactorFailed, 60, p, None, None, now);
             return failed(FailureReason::Challenge);
@@ -979,7 +944,7 @@ impl AuthGate {
         let mut attempt = None;
         for i in 0..CODE_ATTEMPTS {
             match self.sessions.use_once(
-                challenge::attempt_key(&self.keys, &opened.once_key, i),
+                challenge::attempt_key(&self.lim.keys, &opened.once_key, i),
                 opened.expires,
                 now,
             ) {
@@ -997,11 +962,9 @@ impl AuthGate {
         }
         // The account's third wrong code in an hour, across prompts: somebody
         // has the password, or the owner mistypes again and again.
-        let wrong = |this: &Self, k: &ThrottleKey, place| {
+        let wrong = |this: &Self, attempt: CodeTry<'_>| {
             this.report(SignalKind::FactorFailed, 70, p, Some(user), None, now);
-            if this.limits.code_wrong(&this.keys, user, k, place, now) {
-                this.report(SignalKind::WrongCodes, 80, p, Some(user), None, now);
-            }
+            attempt.wrong();
             failed(FailureReason::WrongCode)
         };
         // Counted before it is checked: per account, or per known browser,
@@ -1009,18 +972,13 @@ impl AuthGate {
         // lock the owner's browser out of this step.
         let recovery = otp::is_recovery_shape(code);
         let device = self.known(&account, p, now);
-        let report = |kind, confidence| self.report(kind, confidence, p, Some(user), None, now);
-        let (code_key, place) = match self
-            .limits
-            .admit_code(&self.keys, user, device, recovery, now, &report)
-        {
-            Ok(CodeAdmission::Go(k, place)) => (k, place),
-            Ok(CodeAdmission::Locked) => return failed(FailureReason::CodeStepLocked),
-            Err(_) => return failed(FailureReason::Unavailable),
+        let attempt = match self.lim.admit_code(user, device, recovery, p, now) {
+            Ok(a) => a,
+            Err(r) => return failed(r.reason()),
         };
         // A store error after this gives the place back: no code was judged.
-        let unavailable = || {
-            self.limits.code_right(&code_key, place);
+        let unavailable = |attempt: CodeTry<'_>| {
+            attempt.give_back();
             failed(FailureReason::Unavailable)
         };
         let step = if recovery {
@@ -1032,7 +990,7 @@ impl AuthGate {
                 .filter(|t| t.confirmed)
                 .and_then(|t| otp::totp_check(&t.secret, code, now));
             if step.is_none() {
-                return wrong(self, &code_key, place);
+                return wrong(self, attempt);
             }
             step
         };
@@ -1040,7 +998,7 @@ impl AuthGate {
         // the right one. Every other code consumes the challenge before the
         // code is used, so a replayed challenge never uses up a code.
         let digest = if recovery {
-            otp::recovery_digest(&self.keys, code)
+            otp::recovery_digest(&self.lim.keys, code)
         } else {
             None
         };
@@ -1050,24 +1008,19 @@ impl AuthGate {
                 None => Ok(Some(false)),
             };
             match known {
-                Ok(Some(false)) => return wrong(self, &code_key, place),
+                Ok(Some(false)) => return wrong(self, attempt),
                 Ok(_) => {}
-                Err(_) => return unavailable(),
+                Err(_) => return unavailable(attempt),
             }
         }
         match self.sessions.use_once(opened.once_key, opened.expires, now) {
             Ok(true) => {}
             Ok(false) => {
-                if self
-                    .limits
-                    .code_wrong(&self.keys, user, &code_key, place, now)
-                {
-                    self.report(SignalKind::WrongCodes, 80, p, Some(user), None, now);
-                }
+                attempt.wrong();
                 self.report(SignalKind::FactorReplayed, 90, p, Some(user), None, now);
                 return failed(FailureReason::Replayed);
             }
-            Err(_) => return unavailable(),
+            Err(_) => return unavailable(attempt),
         }
         let accepted = match step {
             Some(step) => match self.identities.advance_totp(user, step) {
@@ -1076,18 +1029,18 @@ impl AuthGate {
                     self.report(SignalKind::FactorReplayed, 80, p, Some(user), None, now);
                     false
                 }
-                Err(_) => return unavailable(),
+                Err(_) => return unavailable(attempt),
             },
             None => match digest.map(|d| self.identities.use_recovery_code(user, &d)) {
                 Some(Ok(true)) => true,
-                Some(Err(_)) => return unavailable(),
+                Some(Err(_)) => return unavailable(attempt),
                 _ => false,
             },
         };
         if !accepted {
-            return wrong(self, &code_key, place);
+            return wrong(self, attempt);
         }
-        self.limits.code_right(&code_key, place);
+        attempt.right();
         SignIn::Verified(self.complete(&account, Some(now), p, now))
     }
 
@@ -1105,9 +1058,9 @@ impl AuthGate {
         payload: Payload,
         p: &Presented<'_>,
     ) -> Result<Issued, AuthError> {
-        let now = self.clock.now();
+        let now = self.lim.clock.now();
         if let Some(raw) = p.token {
-            if let TokenCheck::Valid(old) = token::check(&self.keys, raw) {
+            if let TokenCheck::Valid(old) = token::check(&self.lim.keys, raw) {
                 self.sessions.end(&old, EndReason::Replaced, now)?;
             }
         }
@@ -1118,7 +1071,7 @@ impl AuthGate {
         if standing.blocks_sign_in(now) {
             return Err(AuthError::InvalidInput("account may not sign in"));
         }
-        let (tok, digest) = token::issue(&self.keys)?;
+        let (tok, digest) = token::issue(&self.lim.keys)?;
         let absolute = now + self.session.absolute;
         let next = now + self.session.recheck;
         let record = SessionRecord {
@@ -1146,12 +1099,12 @@ impl AuthGate {
     /// [`AuthError::Store`].
     pub fn sign_out(&self, p: &Presented<'_>) -> Result<bool, AuthError> {
         let Some(raw) = p.token else { return Ok(false) };
-        let TokenCheck::Valid(d) = token::check(&self.keys, raw) else {
+        let TokenCheck::Valid(d) = token::check(&self.lim.keys, raw) else {
             return Ok(false);
         };
         Ok(self
             .sessions
-            .end(&d, EndReason::SignedOut, self.clock.now())?
+            .end(&d, EndReason::SignedOut, self.lim.clock.now())?
             .is_some())
     }
 
@@ -1163,7 +1116,7 @@ impl AuthGate {
     pub fn end_session(&self, member: &Member) -> Result<bool, AuthError> {
         Ok(self
             .sessions
-            .end(member.digest(), EndReason::SignedOut, self.clock.now())?
+            .end(member.digest(), EndReason::SignedOut, self.lim.clock.now())?
             .is_some())
     }
 
@@ -1175,7 +1128,7 @@ impl AuthGate {
     pub fn sign_out_everywhere(&self, user: UserId) -> Result<u32, AuthError> {
         Ok(self
             .sessions
-            .end_all(user, EndReason::RevokedAll, self.clock.now())?)
+            .end_all(user, EndReason::RevokedAll, self.lim.clock.now())?)
     }
 
     /// The live sessions of `user`.
@@ -1219,7 +1172,7 @@ impl AuthGate {
             standing,
             roles: roles.iter().map(|r| Box::from(*r)).collect(),
             tenant: None,
-            created: self.clock.now(),
+            created: self.lim.clock.now(),
         })?)
     }
 
@@ -1248,9 +1201,9 @@ impl AuthGate {
         p: &Presented<'_>,
     ) -> Result<DeviceToken, AuthError> {
         let hash = self.hasher.hash(new_password)?;
-        let tag = device::password_tag(&self.keys, Some(&hash));
+        let tag = device::password_tag(&self.lim.keys, Some(&hash));
         self.identities.set_password(user, hash)?;
-        let now = self.clock.now();
+        let now = self.lim.clock.now();
         if self
             .sessions
             .end_all(user, EndReason::RevokedAll, now)
@@ -1260,8 +1213,10 @@ impl AuthGate {
                 .end_all(user, EndReason::RevokedAll, now)
                 .map_err(AuthError::SessionsLeft)?;
         }
-        self.limits.remember(&self.keys, user, tag, p.peer, now);
-        device::issue(&self.keys, user, tag, now)
+        self.lim
+            .limits
+            .remember(&self.lim.keys, user, tag, p.peer, now);
+        device::issue(&self.lim.keys, user, tag, now)
     }
 
     /// The known-browser cookie for somebody already signed in (the
@@ -1298,7 +1253,7 @@ impl AuthGate {
         p: &Presented<'_>,
     ) -> Result<DeviceToken, Failure> {
         let refuse = |reason| Err(Failure { reason });
-        let now = self.clock.now();
+        let now = self.lim.clock.now();
         let id = session;
         let session = Some(session);
         let account = match self.identities.account(user) {
@@ -1315,62 +1270,24 @@ impl AuthGate {
             });
         }
         // A session gets a few wrong passwords in its life, so a stolen
-        // session is no way to guess the password. The session's count goes
-        // first, so a used-up session can't eat the account's; a right
-        // password, or a try nothing judged, gives its place back.
-        let (count, place) = match self.limits.admit_confirm(
-            &self.keys,
-            user,
-            id.as_bytes(),
-            self.session.absolute,
-            u32::from(SESSION_CONFIRMS),
-            now,
-        ) {
-            Ok(Some(c)) => c,
-            Ok(None) => {
-                self.report(SignalKind::SignInBlocked, 90, p, Some(user), session, now);
-                return refuse(FailureReason::Locked);
-            }
-            Err(_) => return refuse(FailureReason::Unavailable),
+        // session is no way to guess the password; the account's count
+        // takes right and wrong ones alike.
+        let attempt = match self.lim.check_confirm(user, id, p) {
+            Ok(a) => a,
+            Err(r) => return refuse(r.reason()),
         };
-        let back = |reason| {
-            self.limits.code_right(&count, place);
-            Err(Failure { reason })
-        };
-        let period_ms = duration_ms(STEP_UP_PERIOD).max(1);
-        let period = now.as_millis() / period_ms;
-        let until = UnixTime::from_millis((period + 1).saturating_mul(period_ms));
-        let claimed = (0..STEP_UP_CHECKS).try_fold(false, |done, i| {
-            if done {
-                return Ok(true);
-            }
-            self.sessions.use_once(
-                challenge::confirm_key(&self.keys, user, period, i),
-                until,
-                now,
-            )
-        });
-        match claimed {
-            Ok(true) => {}
-            Ok(false) => {
-                self.report(SignalKind::SignInBlocked, 80, p, Some(user), session, now);
-                return back(FailureReason::Locked);
-            }
-            Err(_) => return back(FailureReason::Unavailable),
-        }
         let Some(hash) = account.password.as_ref() else {
             let _ = self.hasher.dummy_check();
-            return back(FailureReason::NoPassword);
+            attempt.give_back();
+            return refuse(FailureReason::NoPassword);
         };
         if !self.hasher.check(hash, password.as_bytes()) {
-            self.limits.settle(&count, place);
+            attempt.wrong();
             self.report(SignalKind::SignInFailed, 70, p, Some(user), session, now);
             return refuse(FailureReason::WrongPassword);
         }
-        self.limits.code_right(&count, place);
-        let tag = device::password_tag(&self.keys, Some(hash));
-        self.limits.remember(&self.keys, user, tag, p.peer, now);
-        device::issue(&self.keys, user, tag, now).map_err(|_| Failure {
+        let tag = device::password_tag(&self.lim.keys, Some(hash));
+        attempt.right(&Credential::tag(tag)).map_err(|_| Failure {
             reason: FailureReason::Unavailable,
         })
     }
@@ -1382,7 +1299,7 @@ impl AuthGate {
     ///
     /// [`AuthError::Store`].
     pub fn set_standing(&self, user: UserId, standing: Standing) -> Result<(), AuthError> {
-        let now = self.clock.now();
+        let now = self.lim.clock.now();
         let ends = standing.ends_sessions(now);
         self.identities.set_standing(user, standing)?;
         if ends {
@@ -1432,7 +1349,7 @@ impl AuthGate {
     ///
     /// [`AuthError::Store`].
     pub fn confirm_totp(&self, user: UserId, code: &str) -> Result<bool, AuthError> {
-        let now = self.clock.now();
+        let now = self.lim.clock.now();
         let Some(account) = self.identities.account(user)? else {
             return Ok(false);
         };
@@ -1507,7 +1424,7 @@ impl AuthGate {
     /// [`Unavailable`](FailureReason::Unavailable).
     pub fn check_totp(&self, user: UserId, code: &str, p: &Presented<'_>) -> Result<(), Failure> {
         let refuse = |reason| Err(Failure { reason });
-        let now = self.clock.now();
+        let now = self.lim.clock.now();
         let account = match self.identities.account(user) {
             Ok(Some(a)) => a,
             Ok(None) => return refuse(FailureReason::UnknownAccount),
@@ -1532,7 +1449,7 @@ impl AuthGate {
                 return Ok(true);
             }
             self.sessions.use_once(
-                challenge::step_up_key(&self.keys, user, period, i),
+                challenge::step_up_key(&self.lim.keys, user, period, i),
                 until,
                 now,
             )
@@ -1587,7 +1504,7 @@ impl AuthGate {
         let mut digests = Vec::with_capacity(otp::RECOVERY_CODES);
         for _ in 0..otp::RECOVERY_CODES {
             let code = otp::new_recovery_code()?;
-            let d = otp::recovery_digest(&self.keys, &code).ok_or(AuthError::Crypto)?;
+            let d = otp::recovery_digest(&self.lim.keys, &code).ok_or(AuthError::Crypto)?;
             digests.push(d);
             codes.push(code);
         }
@@ -1603,10 +1520,10 @@ impl AuthGate {
     /// [`AuthError::Random`].
     pub fn passkey_registration(&self, user: UserId) -> Result<Challenge, AuthError> {
         challenge::issue(
-            &self.keys,
+            &self.lim.keys,
             Purpose::PasskeyRegister,
             Some(user),
-            self.clock.now() + CHALLENGE_TTL,
+            self.lim.clock.now() + CHALLENGE_TTL,
         )
     }
 
@@ -1623,10 +1540,15 @@ impl AuthGate {
         client_data_json: &[u8],
         authenticator_data: &[u8],
     ) -> Result<(), PasskeyError> {
-        let now = self.clock.now();
+        let now = self.lim.clock.now();
         let client = passkey::check_client(rp, client_data_json, Ceremony::Create)?;
-        let opened = challenge::open(&self.keys, &client.challenge, Purpose::PasskeyRegister, now)
-            .ok_or(PasskeyError::Challenge)?;
+        let opened = challenge::open(
+            &self.lim.keys,
+            &client.challenge,
+            Purpose::PasskeyRegister,
+            now,
+        )
+        .ok_or(PasskeyError::Challenge)?;
         if opened.user != Some(user) {
             return Err(PasskeyError::Challenge);
         }
@@ -1657,10 +1579,10 @@ impl AuthGate {
     /// [`AuthError::Random`].
     pub fn passkey_challenge(&self) -> Result<Challenge, AuthError> {
         challenge::issue(
-            &self.keys,
+            &self.lim.keys,
             Purpose::PasskeySignIn,
             None,
-            self.clock.now() + CHALLENGE_TTL,
+            self.lim.clock.now() + CHALLENGE_TTL,
         )
     }
 
@@ -1677,7 +1599,7 @@ impl AuthGate {
         signature: &[u8],
         p: &Presented<'_>,
     ) -> SignIn {
-        let now = self.clock.now();
+        let now = self.lim.clock.now();
         let fail = |e: PasskeyError, user: Option<UserId>| {
             let kind = if e == PasskeyError::CounterRegressed {
                 SignalKind::PasskeyCloned
@@ -1691,9 +1613,12 @@ impl AuthGate {
             Ok(c) => c,
             Err(e) => return fail(e, None),
         };
-        let Some(opened) =
-            challenge::open(&self.keys, &client.challenge, Purpose::PasskeySignIn, now)
-        else {
+        let Some(opened) = challenge::open(
+            &self.lim.keys,
+            &client.challenge,
+            Purpose::PasskeySignIn,
+            now,
+        ) else {
             return fail(PasskeyError::Challenge, None);
         };
         let data = match passkey::check_authenticator(rp, authenticator_data) {
@@ -1759,12 +1684,13 @@ impl AuthGate {
         session: SessionId,
         action: &str,
     ) -> Result<Challenge, AuthError> {
-        let context = challenge::action_context(&self.keys, session.as_bytes(), action.as_bytes());
+        let context =
+            challenge::action_context(&self.lim.keys, session.as_bytes(), action.as_bytes());
         challenge::issue_in(
-            &self.keys,
+            &self.lim.keys,
             Purpose::ActionProof,
             Some(user),
-            self.clock.now() + ACTION_PROOF_TTL,
+            self.lim.clock.now() + ACTION_PROOF_TTL,
             &context,
         )
     }
@@ -1801,7 +1727,7 @@ impl AuthGate {
         p: &Presented<'_>,
     ) -> Result<(), Failure> {
         let refuse = |reason| Err(Failure { reason });
-        let now = self.clock.now();
+        let now = self.lim.clock.now();
         let fail = |e: PasskeyError| {
             let kind = if e == PasskeyError::CounterRegressed {
                 SignalKind::PasskeyCloned
@@ -1832,8 +1758,9 @@ impl AuthGate {
         let checks = u32::from(ACTION_PROOF_CHECKS);
         let (count, place) =
             match self
+                .lim
                 .limits
-                .admit_action(&self.keys, user, STEP_UP_PERIOD, checks, now)
+                .admit_action(&self.lim.keys, user, STEP_UP_PERIOD, checks, now)
             {
                 Ok(Some(c)) => c,
                 Ok(None) => {
@@ -1848,9 +1775,9 @@ impl AuthGate {
                 Err(e) => return fail(e),
             };
             let context =
-                challenge::action_context(&self.keys, session.as_bytes(), action.as_bytes());
+                challenge::action_context(&self.lim.keys, session.as_bytes(), action.as_bytes());
             let opened = challenge::open_in(
-                &self.keys,
+                &self.lim.keys,
                 &client.challenge,
                 Purpose::ActionProof,
                 now,
@@ -1894,12 +1821,12 @@ impl AuthGate {
             }
         })();
         match &judged {
-            Ok(()) => self.limits.code_right(&count, place),
+            Ok(()) => self.lim.limits.code_right(&count, place),
             Err(f) if f.reason == FailureReason::Unavailable => {
-                self.limits.code_right(&count, place);
+                self.lim.limits.code_right(&count, place);
             }
             Err(_) => {
-                let _ = self.limits.store.settle(&count, place);
+                let _ = self.lim.limits.store.settle(&count, place);
             }
         }
         judged
@@ -1908,8 +1835,8 @@ impl AuthGate {
     /// Drop expired sessions, spent challenges and expired sign-in counts.
     /// Call from a timer.
     pub fn purge(&self) -> usize {
-        let now = self.clock.now();
-        self.sessions.purge(now) + self.limits.store.purge(now)
+        let now = self.lim.clock.now();
+        self.sessions.purge(now) + self.lim.limits.store.purge(now)
     }
 }
 

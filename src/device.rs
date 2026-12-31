@@ -61,6 +61,19 @@ pub(crate) fn password_tag(keys: &GateKeys, hash: Option<&PasswordHash>) -> [u8;
     t
 }
 
+/// The same tag for a program's own password version (see
+/// [`Credential`](crate::Credential)). A different label keeps it apart from
+/// tags made from a hash.
+pub(crate) fn version_tag(keys: &GateKeys, version: &[u8]) -> [u8; 8] {
+    let mut h = mac::Blake3Mac::new(&keys.device);
+    h.update(b"version");
+    h.update(version);
+    let full = h.finalize();
+    let mut t = [0u8; 8];
+    t.copy_from_slice(&full[..8]);
+    t
+}
+
 fn tag(keys: &GateKeys, head: &[u8]) -> [u8; 16] {
     let full = mac::blake3_keyed(&keys.device, head);
     let mut t = [0u8; 16];

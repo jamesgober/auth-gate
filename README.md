@@ -30,7 +30,7 @@
         <strong>MSRV is 1.85+</strong> (Rust 2024 edition). <code>#![forbid(unsafe_code)]</code>.
     </p>
     <blockquote>
-        <strong>Status: <code>0.6.1</code>, pre-release.</strong> Published on crates.io. The API may still change before 1.0.
+        <strong>Status: <code>0.6.2</code>, pre-release.</strong> Published on crates.io. The API may still change before 1.0.
     </blockquote>
 </div>
 
@@ -77,7 +77,7 @@ match gate.authenticate(&client.token(cookie_value)) {
 
 Guessing stays expensive, and nobody can lock you out of your own account by typing wrong passwords for it. There is no automatic account lock. A browser that signed in to the account before, and a passkey, always get in. On a new browser you may have to wait while somebody is guessing; the tables below say how long.
 
-- **One address and one name:** 5 failures in 15 minutes pause that pair for 15 minutes, doubling up to a day while it goes on. After 20 failures in a day the pair gets one check every 15 minutes instead of being refused. IPv6 counts by /64, and by /48 with 20.
+- **One address and one name:** 5 failures in 15 minutes pause that pair for 15 minutes, each time. After 20 failures in a day the pair gets one check every 15 minutes instead of being refused. IPv6 counts by /64, and by /48 with 20.
 - **One address across every name:** 50 failures in 15 minutes pause the address (200 for an IPv6 /48). A right password from it gives back its own place, never the others'.
 - **The name alone:** after 20 failures in 15 minutes its checks are rationed, never locked. Addresses with fewer than three failures on the name get one check every 30 seconds; the rest share one every 2 minutes. An address the account signed in from before has an allowance of its own of 5 failures in 15 minutes (see Known addresses).
 - **A known browser** (one that signed in to the account before) skips all of that, with an allowance of its own of 5 failures. It shows this with a signed cookie from `device_token`. Past the allowance it signs in the normal way.
@@ -133,6 +133,31 @@ After a complete sign-in, every factor passed, the gate remembers the address fo
 They are personal data, and so is the known-browser cookie: it names the account in readable form and stays for a year, after sign-out too, so a shared computer keeps it. The store keeps only keyed digests, never the address. Call `forget_known_addresses(user)` when you delete an account.
 
 The limits don't make a refused sign-in cheap: each still costs a full Argon2id check, so that a refusal looks like any other failure. A flood of sign-ins is a CPU problem; put a rate limit in front of the login page. A shared `ThrottleStore` gets about 10 calls per sign-in, one after another, so give each a short timeout. `CodeStepLocked` can also come from the owner's own typos: the mail it sends should say "if this wasn't you".
+
+### Checking passwords yourself
+
+Whoever can use the gate should. A program whose own database checks the password, and so never hands out a hash, can still have these limits with `SignInLimits`. The gate runs on it, so both run the same code. Ask before each check and settle the answer once:
+
+```rust
+use auth_gate::{Credential, SignInLimits};
+
+let limits = SignInLimits::builder(keys)
+    .peer_trust(PeerTrust::Real)
+    .throttle_store(shared_store)
+    .build()?;
+
+// A value you change with every new password and keep with it; a counter is fine.
+let cred = Credential::from_version(&password_version.to_be_bytes());
+match limits.check(name, user_id, Some(&cred), &client) {
+    Ok(attempt) if db_checks_password(name, password) => {
+        let cookie = attempt.right()?; // the known-browser cookie
+    }
+    Ok(attempt) => attempt.wrong(),
+    Err(_) => { /* hash a dummy value all the same, then show FAILURE_MESSAGE */ }
+}
+```
+
+Pass `None` as the user for a name without an account: it is counted the same way. A try dropped without an answer counts as wrong; `give_back` is for a store error or a right password on an account that may not sign in. Every refusal, and every name without an account, should still cost one full password hash against a dummy value, so a refusal looks and takes like a wrong password. `check_code` counts codes at sign-in, `check_confirm` a password asked again in a session, and `password_set` gives the browser that set a new password its cookie and voids the others.
 
 ## A passkey before a dangerous action
 

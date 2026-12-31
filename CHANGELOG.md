@@ -13,6 +13,29 @@
 
 ---
 
+## [0.6.2] - 2026-12-31
+
+### Added
+
+- `SignInLimits`: the sign-in limits for a program whose own store checks
+  the password. `check` before a password, `check_code` before a code,
+  `check_confirm` before a password asked again in a session, each giving a
+  try to settle once (`right`, `wrong` or `give_back`; dropped, it counts
+  as wrong). `password_set` knows the browser that set a password and
+  voids the others. `Credential::from_version` stands in for the hash in
+  the known-browser cookie. `AuthGate` runs on it, so both do the same
+  store work.
+
+### Changed
+
+- A pair (one address on one name) is paused for 15 minutes each time its
+  failures fill its limit, no longer doubling up to a day. The pair's day
+  limit already bounds it, so the checked guesses a day stay the same, and
+  somebody behind the same address isn't held out longer and longer. A new
+  `ThrottlePolicy::pair_pause` holds it; `pause` is for addresses.
+- `confirm_password` keeps the account's count in the throttle store, like
+  the session's, over a rolling 15 minutes.
+
 ## [0.6.1] - 2026-12-30
 
 ### Changed
