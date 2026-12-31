@@ -75,7 +75,7 @@ match gate.authenticate(&client.token(cookie_value)) {
 
 ## Sign-in limits
 
-Guessing stays expensive, and nobody can lock you out of your own account by typing wrong passwords for it. There is no automatic account lock. A browser that signed in to the account before, and a passkey, always get in. On a new browser at a new place you may have to wait while somebody is guessing; the tables below say how long.
+Guessing stays expensive, and nobody can lock you out of your own account by typing wrong passwords for it. There is no automatic account lock. A browser that signed in to the account before, and a passkey, always get in. On a new browser you may have to wait while somebody is guessing; the tables below say how long.
 
 - **One address and one name:** 5 failures in 15 minutes pause that pair for 15 minutes, doubling up to a day while it goes on. After 20 failures in a day the pair gets one check every 15 minutes instead of being refused. IPv6 counts by /64, and by /48 with 20.
 - **One address across every name:** 50 failures in 15 minutes pause the address (200 for an IPv6 /48). A right password from it gives back its own place, never the others'.

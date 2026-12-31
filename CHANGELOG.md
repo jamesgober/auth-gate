@@ -38,7 +38,8 @@ Update if strangers can reach your login page.
 - Sign-in limits in place of the account lock. Every limit counts a place
   before the password is checked, and a right password gives its places
   back. Nobody can lock a person out: a browser that signed in before and
-  a passkey always get in.
+  a passkey always get in. On a new browser you may have to wait while
+  somebody is guessing.
   - One address and one name: 5 failures in 15 minutes pause the pair,
     doubling up to a day. After 20 failures in a day the pair gets one
     check every 15 minutes instead of being refused. IPv6 counts by /64,
