@@ -153,6 +153,8 @@ gate.check_passkey(member.user(), member.session_id(), "delete project 42", &rp,
 - Each account gets 10 checks per 15 minutes, a count of their own, apart from sign-in and from `check_totp`. It never locks the account.
 - At registration, put `PASSKEY_ALGORITHMS` in `pubKeyCredParams`, so the browser only offers keys the gate accepts.
 
+**A passkey doesn't make the password sign-in any stronger.** An account with a passkey but no authenticator app still signs in with the password alone, and no recovery code is asked for: recovery codes only come into it when the account has an app. Signing in with the passkey is the strong way in; the password next to it stays as strong as the password. For an account that must always take two steps, add an authenticator app as well.
+
 ## What it stops
 
 | Threat | Defence |
