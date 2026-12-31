@@ -60,9 +60,15 @@
 - `confirm_password` keeps the account's count in the throttle store, like
   the session's, over a rolling 15 minutes.
 - `MemoryThrottle` drops in the new order when a pool is full, one key at
-  a time, and a new key in a full pool costs a few microseconds. A full
-  store takes more memory: about 210 MB with one failure per key, where it
-  was 150 MB. `THROTTLE_ENTRY_BYTES` is 288 now.
+  a time, and a new key in a full pool costs a few microseconds. It takes
+  more memory: the four large pools take about 210 MB full, where they
+  took 150 MB; all seven about 275 MB. `THROTTLE_ENTRY_BYTES` is 288 now.
+
+### Fixed
+
+- When a pool of the throttle store was full, the counts of one sign-in
+  could push each other out and start over. They stay now while codes or
+  passwords are being tried. Update from 0.6.0 and 0.6.1.
 
 ## [0.6.1] - 2026-12-30
 

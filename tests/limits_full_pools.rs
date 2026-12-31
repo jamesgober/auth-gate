@@ -392,17 +392,16 @@ fn pools_of_one_and_two_keys_keep_every_limit() {
     }
 }
 
-/// What it costs to wash out an account's grown code count: writes of
-/// other accounts' grown counts after the count's last try, at least two
-/// for each key of three quarters of the pool.
+/// An account's code count stays while other accounts' counts, written
+/// after its last try, fill most of the pool.
 #[test]
-fn washing_out_a_code_count_costs_most_of_the_pool() {
+fn a_code_count_stays_while_others_fill_most_of_the_pool() {
     let cap = 64;
     let at = from("203.0.113.66");
     let v = user(1);
     // A fresh pool for each number of other accounts, so that looking at
     // the account's count never renews it.
-    let washed_after = (1..200u32)
+    let gone_after = (1..200u32)
         .find(|&others| {
             let s = store(cap);
             let l = lim(s);
@@ -419,21 +418,14 @@ fn washing_out_a_code_count_costs_most_of_the_pool() {
             let t = ticket(&l, v, &at);
             code(&l, v, &t, &at) && code(&l, v, &t, &at)
         })
-        .expect("washed out at some point");
+        .expect("gone at some point");
     // Each other account writes two grown keys (its count and its warning
-    // count) and its tries: a pool of 64 keeps 48 grown keys.
-    println!(
-        "an account's count washed out after {washed_after} other accounts in a pool of {cap}"
-    );
-    assert!(washed_after * 2 >= 40, "{washed_after}");
+    // count): a pool of 64 keeps 48 grown keys.
+    assert!(gone_after * 2 >= 40, "{gone_after}");
 }
 
-/// The case that found the fault, as first written: one ticket while 400
-/// other accounts' tickets go through a pool of 100 code counts, 200 times
-/// over, each run with its own random order of keys. The tickets' own pool
-/// keeps the accounts' bound here; with that one small too, 400 accounts'
-/// passwords between two tries wash out both counts, the price
-/// `washing_out_a_code_count_costs_most_of_the_pool` measures.
+/// One ticket and its account keep their limits while many others use a
+/// small pool, 200 times over.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow in debug builds: run with --release")]
 fn one_ticket_in_a_full_pool_200_times() {

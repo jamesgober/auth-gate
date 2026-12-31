@@ -943,10 +943,7 @@ fn a_full_pool_keeps_a_names_pressure() {
 
 /// The code count of somebody under attack against many made-up accounts
 /// with more wrong codes each.
-/// A full pool of code counts keeps an account's limit while other
-/// accounts' counts fit in the part of the pool kept for grown counts
-/// (three quarters). Washing one out takes the passwords of more accounts
-/// than that, within the hour: `limits_full_pools` measures the price.
+/// A full pool of code counts keeps an account's limit.
 #[test]
 fn a_full_code_pool_keeps_the_limit() {
     let store =

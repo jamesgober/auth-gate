@@ -37,6 +37,7 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test --all-features
+        timeout-minutes: 30
       - name: Doc
         run: cargo doc --no-deps --all-features
         env:
@@ -84,8 +85,26 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo test --release --all-features --no-run
       - name: A day of guessing
-        run: cargo test --release --test limits_day --test limits_day_more --test limits_memory -- --nocapture
+        run: cargo test --release --all-features --test limits_day -- --nocapture
+        timeout-minutes: 15
+      - name: A day of guessing, more paces
+        run: cargo test --release --all-features --test limits_day_more -- --nocapture
+        timeout-minutes: 30
+      - name: Memory of a full store
+        run: cargo test --release --all-features --test limits_memory -- --nocapture
+        timeout-minutes: 10
+      - name: Full pools
+        run: cargo test --release --all-features --test limits_full_pools -- --include-ignored
+        timeout-minutes: 10
+      - name: Code tickets
+        run: cargo test --release --all-features --test limits_tickets -- --include-ignored
+        timeout-minutes: 10
+      - name: The store under many threads
+        run: cargo test --release --all-features --test limits_store -- --include-ignored
+        timeout-minutes: 10
 
   security:
     name: Security (audit + deny)
