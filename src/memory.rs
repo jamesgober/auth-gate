@@ -599,6 +599,16 @@ impl IdentityStore for MemoryIdentities {
         })
     }
 
+    fn has_recovery_code(
+        &self,
+        user: UserId,
+        code: &RecoveryDigest,
+    ) -> Result<Option<bool>, StoreError> {
+        let inner = self.inner.read().map_err(poisoned)?;
+        let row = inner.rows.get(&user).ok_or(StoreError::NotFound)?;
+        Ok(Some(row.recovery.contains(code)))
+    }
+
     fn add_passkey(&self, user: UserId, passkey: Passkey) -> Result<(), StoreError> {
         let mut inner = self.inner.write().map_err(poisoned)?;
         if inner.by_credential.contains_key(&passkey.credential) {

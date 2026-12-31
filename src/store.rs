@@ -299,6 +299,23 @@ pub trait IdentityStore: Send + Sync {
     /// [`StoreError`].
     fn use_recovery_code(&self, user: UserId, code: &RecoveryDigest) -> Result<bool, StoreError>;
 
+    /// Whether `code` is one of `user`'s unused recovery codes, without
+    /// using it. `None`, the default, when the store doesn't say: then a
+    /// mistyped recovery code ends its sign-in prompt, and the person signs
+    /// in again. With an answer, the prompt stays open for the right one.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`].
+    fn has_recovery_code(
+        &self,
+        user: UserId,
+        code: &RecoveryDigest,
+    ) -> Result<Option<bool>, StoreError> {
+        let _ = (user, code);
+        Ok(None)
+    }
+
     /// Add a passkey.
     ///
     /// # Errors

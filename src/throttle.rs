@@ -254,6 +254,12 @@ pub enum ThrottleKind {
     PairDay,
     /// The ration for addresses past their day on the name (a bucket).
     Slow,
+    /// Wrong codes of one account in an hour, for the warning (places,
+    /// mark).
+    WrongCodes,
+    /// Passkey proofs for one action of one account (places; a right one
+    /// gives its place back).
+    ActionProofs,
 }
 
 /// Which bounded map a key lives in, so keys that anybody can make up never
@@ -272,8 +278,18 @@ pub enum Pool {
     /// The addresses each account signed in from, and their allowances.
     /// They last 90 days, so they have a pool of their own and never push
     /// out a running count.
+    ///
+    /// Size it for the accounts that sign in within 90 days: every sign-in
+    /// with a right password writes a key here, and so does a sign-up. When
+    /// it is full, the shortest and oldest lists go first, and their owners
+    /// lose the allowance of a known address until they sign in again. A
+    /// known browser and a passkey still get in.
     Homes,
     /// Codes at sign-in. Only somebody with the password makes these.
+    ///
+    /// Size it for the accounts with an authenticator that sign in within
+    /// an hour. When it is full, a count that was pushed out starts over,
+    /// and [`ThrottleStore::crowded`] says so.
     Codes,
 }
 
@@ -401,8 +417,9 @@ impl Take {
 ///   ones that protect real accounts. When a pool is full, drop what has
 ///   expired, then the smallest and oldest counts, never a running pause,
 ///   and say so through [`crowded`](Self::crowded).
-/// - Treat state written more than a minute after `at` as absent: the
-///   clock was ahead and came back.
+/// - State written more than a minute after `at` is from a clock that was
+///   ahead or stepped back: move its times back by the difference, so what
+///   was running keeps the time it had left, neither cleared nor longer.
 /// - One sign-in makes about ten calls in a row. A store over the network
 ///   needs a short timeout on each, since a sign-in waits for all of them.
 pub trait ThrottleStore: Send + Sync {
@@ -535,7 +552,9 @@ pub trait ThrottleStore: Send + Sync {
     }
 }
 
-/// State written this far after `at` is from a clock that was ahead.
+/// State written this far after `at` is from a clock that was ahead, or
+/// the clock stepped back: its times move back by the step, so what was
+/// running keeps the time it had left, neither cleared nor made longer.
 const AHEAD_MS: u64 = 60_000;
 
 /// The settled flag in a place's id.
@@ -568,18 +587,47 @@ impl Entry {
         self.written > now.saturating_add(AHEAD_MS)
     }
 
+    /// Move an entry written ahead of `now` back by the step.
+    fn rebase(&mut self, now: u64) {
+        if !self.ahead(now) {
+            return;
+        }
+        let step = self.written - now;
+        let back = |t: &mut u64| *t = t.saturating_sub(step);
+        for (t, _) in &mut self.places {
+            back(t);
+        }
+        for (_, u) in &mut self.items {
+            back(u);
+        }
+        back(&mut self.next_draw);
+        back(&mut self.paused_until);
+        back(&mut self.marked_until);
+        back(&mut self.keep_until);
+        self.written = now;
+    }
+
     /// Order for dropping when a pool is full, lowest first: what has
     /// expired, then counts without a running pause, smallest and oldest
-    /// first.
-    fn rank(&self, now: u64) -> (bool, usize, u64) {
-        if self.keep_until <= now || self.ahead(now) {
+    /// first. A name's pressure and its rations, while they run, rank with
+    /// the pauses: they are small but hold a name under guessing back.
+    fn rank(&self, kind: ThrottleKind, now: u64) -> (bool, usize, u64) {
+        if self.keep_until <= now {
             return (false, 0, 0);
         }
         let size = self.places.len()
             + self.items.iter().filter(|(_, u)| *u > now).count()
             + usize::from(self.next_draw > now)
             + usize::from(self.marked_until > now);
-        (self.paused_until > now, size, self.written)
+        let holds = match kind {
+            ThrottleKind::Pressure => self.marked_until > now,
+            ThrottleKind::Clean
+            | ThrottleKind::Dirty
+            | ThrottleKind::Single
+            | ThrottleKind::Slow => self.next_draw > now,
+            _ => false,
+        };
+        (self.paused_until > now || holds, size, self.written)
     }
 }
 
@@ -589,6 +637,9 @@ struct Map {
     tidied: u64,
     next_id: u64,
 }
+
+/// Wrong codes in an account's hour before `SignalKind::WrongCodes`.
+const WARN_AFTER: u32 = 3;
 
 /// Bytes one tracked key takes, about (the entry, the map slot, and room
 /// for a few places). The address and pair counts hold at most their limit
@@ -679,8 +730,11 @@ impl MemoryThrottle {
         now: u64,
         f: impl FnOnce(&Entry) -> T,
     ) -> Result<Option<T>, StoreError> {
-        let map = self.maps[key.pool.index()].lock().map_err(poisoned)?;
-        Ok(map.keys.get(key).filter(|e| !e.ahead(now)).map(f))
+        let mut map = self.maps[key.pool.index()].lock().map_err(poisoned)?;
+        Ok(map.keys.get_mut(key).map(|e| {
+            e.rebase(now);
+            f(e)
+        }))
     }
 
     fn change<T>(
@@ -712,9 +766,7 @@ impl MemoryThrottle {
         map.next_id = map.next_id.wrapping_add(1) & !SETTLED;
         let id = map.next_id;
         let e = map.keys.entry(*key).or_default();
-        if e.ahead(now) {
-            *e = Entry::default();
-        }
+        e.rebase(now);
         e.written = e.written.max(now);
         Ok(f(e, id))
     }
@@ -725,15 +777,24 @@ impl MemoryThrottle {
     fn make_room(map: &mut Map, cap: usize, now: u64) -> bool {
         if now.saturating_sub(map.tidied) >= 1000 || now < map.tidied {
             map.tidied = now;
-            map.keys.retain(|_, e| e.keep_until > now && !e.ahead(now));
+            map.keys.retain(|_, e| {
+                e.rebase(now);
+                e.keep_until > now
+            });
         }
         if map.keys.len() < cap {
             return false;
         }
         let batch = (cap / 256).max(1);
         let need = (map.keys.len() + batch - cap).min(map.keys.len());
-        let mut ranked: Vec<((bool, usize, u64), ThrottleKey)> =
-            map.keys.iter().map(|(k, e)| (e.rank(now), *k)).collect();
+        for e in map.keys.values_mut() {
+            e.rebase(now);
+        }
+        let mut ranked: Vec<((bool, usize, u64), ThrottleKey)> = map
+            .keys
+            .iter()
+            .map(|(k, e)| (e.rank(k.kind(), now), *k))
+            .collect();
         if need < ranked.len() {
             ranked.select_nth_unstable_by_key(need, |r| r.0);
         }
@@ -910,7 +971,10 @@ impl ThrottleStore for MemoryThrottle {
             .map(|p| {
                 self.maps[p.index()].lock().map_or(0, |mut m| {
                     let before = m.keys.len();
-                    m.keys.retain(|_, e| e.keep_until > now && !e.ahead(now));
+                    m.keys.retain(|_, e| {
+                        e.rebase(now);
+                        e.keep_until > now
+                    });
                     m.keys.shrink_to_fit();
                     before - m.keys.len()
                 })
@@ -1653,14 +1717,61 @@ impl Limits {
         }
     }
 
+    /// A place for a passkey proof of `user`, or `None` past `limit` in
+    /// `window`. Give it back for a right proof, settle it for a wrong one.
+    pub(crate) fn admit_action(
+        &self,
+        keys: &GateKeys,
+        user: UserId,
+        window: Duration,
+        limit: u32,
+        now: UnixTime,
+    ) -> Result<Option<(ThrottleKey, Place)>, StoreError> {
+        let k = key(
+            keys,
+            ThrottleKind::ActionProofs,
+            Pool::Accounts,
+            Some(Subject::Account(user)),
+            &[],
+        );
+        Ok(match self.store.take(&k, now, window, limit)? {
+            Take::Place(place) => Some((k, place)),
+            Take::Full { .. } => None,
+        })
+    }
+
     /// A right code gives its place back.
     pub(crate) fn code_right(&self, k: &ThrottleKey, place: Place) {
         let _ = self.store.give_back(k, place);
     }
 
-    /// A wrong code: its place stays as a failure.
-    pub(crate) fn code_wrong(&self, k: &ThrottleKey, place: Place) {
-        let _ = self.store.settle(k, place);
+    /// A wrong code: its place stays as a failure. Returns whether this is
+    /// the account's third wrong code in the hour and nobody was told yet:
+    /// somebody has the password, or the owner mistypes again and again.
+    pub(crate) fn code_wrong(
+        &self,
+        keys: &GateKeys,
+        user: UserId,
+        k: &ThrottleKey,
+        place: Place,
+        now: UnixTime,
+    ) -> bool {
+        let s = &*self.store;
+        let _ = s.settle(k, place);
+        let hour = Duration::from_secs(3_600);
+        let w = key(
+            keys,
+            ThrottleKind::WrongCodes,
+            Pool::Codes,
+            Some(Subject::Account(user)),
+            &[],
+        );
+        let third = matches!(s.take(&w, now, hour, WARN_AFTER - 1), Ok(Take::Full { .. }));
+        if !third || s.marked(&w, now).unwrap_or(true) {
+            return false;
+        }
+        let _ = s.mark(&w, now, now + hour);
+        true
     }
 }
 
@@ -1809,7 +1920,7 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_that_was_ahead_leaves_nothing_behind() {
+    fn a_clock_step_back_keeps_what_was_left() {
         let s = MemoryThrottle::new();
         let t = UnixTime::from_secs(1_000_000);
         let ahead = t + Duration::from_secs(365 * 86_400);
@@ -1822,11 +1933,20 @@ mod tests {
         s.pause(&k(1, Pool::Pairs), ahead, &b).unwrap();
         s.mark(&k(2, Pool::Pairs), ahead, ahead + w).unwrap();
         s.take(&k(3, Pool::Pairs), ahead, w, 1).unwrap();
-        // Back to the right time.
-        assert!(s.paused_until(&k(1, Pool::Pairs), t).unwrap().is_none());
-        assert!(!s.marked(&k(2, Pool::Pairs), t).unwrap());
+        // Back to the right time: each keeps what it had left, no more.
+        assert_eq!(s.paused_until(&k(1, Pool::Pairs), t).unwrap(), Some(t + w));
+        assert!(s.marked(&k(2, Pool::Pairs), t).unwrap());
         assert!(
             s.take(&k(3, Pool::Pairs), t, w, 1)
+                .unwrap()
+                .place()
+                .is_none()
+        );
+        let later = t + w + Duration::from_secs(1);
+        assert!(s.paused_until(&k(1, Pool::Pairs), later).unwrap().is_none());
+        assert!(!s.marked(&k(2, Pool::Pairs), later).unwrap());
+        assert!(
+            s.take(&k(3, Pool::Pairs), later, w, 1)
                 .unwrap()
                 .place()
                 .is_some()

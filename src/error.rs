@@ -48,6 +48,10 @@ pub enum AuthError {
     InvalidInput(&'static str),
     /// A session payload over the size limit.
     PayloadTooLarge,
+    /// The password was changed, but the account's sessions could not be
+    /// ended: call [`sign_out_everywhere`](crate::AuthGate::sign_out_everywhere)
+    /// until it works.
+    SessionsLeft(StoreError),
 }
 
 impl fmt::Display for AuthError {
@@ -58,6 +62,7 @@ impl fmt::Display for AuthError {
             Self::Crypto => f.write_str("cryptographic operation failed"),
             Self::InvalidInput(what) => write!(f, "invalid {what}"),
             Self::PayloadTooLarge => f.write_str("session payload too large"),
+            Self::SessionsLeft(e) => write!(f, "password changed, sessions not ended: {e}"),
         }
     }
 }
@@ -65,7 +70,7 @@ impl fmt::Display for AuthError {
 impl std::error::Error for AuthError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Store(e) => Some(e),
+            Self::Store(e) | Self::SessionsLeft(e) => Some(e),
             _ => None,
         }
     }

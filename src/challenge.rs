@@ -14,7 +14,14 @@ use core::fmt;
 
 use crypt_io::mac;
 
-use crate::{codec, error::AuthError, id::UserId, keys::GateKeys, rand, time::UnixTime};
+use crate::{
+    codec,
+    error::AuthError,
+    id::{SessionId, UserId},
+    keys::GateKeys,
+    rand,
+    time::UnixTime,
+};
 
 pub(crate) const RAW_LEN: usize = 57;
 
@@ -148,8 +155,8 @@ pub(crate) fn open_in(
 const LABEL_ATTEMPT: &[u8] = b"attempt\0";
 const LABEL_STEP_UP: &[u8] = b"step-up\0";
 const LABEL_ACTION: &[u8] = b"action\0";
-const LABEL_ACTION_PROOF: &[u8] = b"action-proof\0";
 const LABEL_CONFIRM: &[u8] = b"confirm\0";
+const LABEL_CONFIRM_SESSION: &[u8] = b"confirm-session\0";
 
 /// The single-use key for code attempt `i` on a challenge.
 pub(crate) fn attempt_key(keys: &GateKeys, once_key: &[u8; 32], i: u8) -> [u8; 32] {
@@ -180,22 +187,27 @@ pub(crate) fn action_context(keys: &GateKeys, session: &[u8; 16], action: &[u8])
     h.finalize()
 }
 
-/// The single-use key for action-proof check `i` of `user` in `period`.
-pub(crate) fn action_key(keys: &GateKeys, user: UserId, period: u64, i: u8) -> [u8; 32] {
-    let mut h = mac::Blake3Mac::new(&keys.challenge);
-    h.update(LABEL_ACTION_PROOF);
-    h.update(&user.as_u128().to_be_bytes());
-    h.update(&period.to_be_bytes());
-    h.update(&[i]);
-    h.finalize()
-}
-
 /// The single-use key for password confirmation `i` of `user` in `period`.
 pub(crate) fn confirm_key(keys: &GateKeys, user: UserId, period: u64, i: u8) -> [u8; 32] {
     let mut h = mac::Blake3Mac::new(&keys.challenge);
     h.update(LABEL_CONFIRM);
     h.update(&user.as_u128().to_be_bytes());
     h.update(&period.to_be_bytes());
+    h.update(&[i]);
+    h.finalize()
+}
+
+/// The one-use key for the `i`th password confirmation of one session.
+pub(crate) fn confirm_session_key(
+    keys: &GateKeys,
+    user: UserId,
+    session: &SessionId,
+    i: u8,
+) -> [u8; 32] {
+    let mut h = mac::Blake3Mac::new(&keys.challenge);
+    h.update(LABEL_CONFIRM_SESSION);
+    h.update(&user.as_u128().to_be_bytes());
+    h.update(session.as_bytes());
     h.update(&[i]);
     h.finalize()
 }
@@ -217,8 +229,8 @@ mod tests {
             LABEL_ATTEMPT,
             LABEL_STEP_UP,
             LABEL_ACTION,
-            LABEL_ACTION_PROOF,
             LABEL_CONFIRM,
+            LABEL_CONFIRM_SESSION,
         ];
         for (i, a) in all.iter().enumerate() {
             assert_eq!(a.last(), Some(&0));

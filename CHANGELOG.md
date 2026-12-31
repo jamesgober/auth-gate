@@ -13,6 +13,40 @@
 
 ---
 
+## [0.6.1] - 2026-12-30
+
+### Changed
+
+- `confirm_password` gives each session 10 tries in its life, right or
+  wrong, on top of the account's count. Past that it refuses that session
+  with `Locked`.
+- A mistyped recovery code at sign-in leaves the prompt open, so the right
+  one can follow on the same prompt, when the identity store answers
+  `has_recovery_code`.
+- `SignalKind::WrongCodes` comes at an account's third wrong code within an
+  hour, across prompts, at most once an hour.
+- When a throttle pool is full, a name's pressure and its rations stay while
+  they run, as a running pause does.
+- When the clock steps back, the limits keep the time they had left. The
+  `ThrottleStore` rules say so now.
+- `change_password` tries once more to end the sessions when the store
+  fails.
+- `check_passkey` counts only wrong proofs: a right one gives its place back
+  in `ACTION_PROOF_CHECKS`, so an owner who confirms many actions in a row
+  isn't stopped. The count now lives in the throttle store.
+
+### Added
+
+- `AuthError::SessionsLeft`: the password is changed, but the sessions could
+  not be ended. End them with `sign_out_everywhere`.
+- `IdentityStore::has_recovery_code`, with a default that says nothing (the
+  0.6.0 behaviour). An own store adds it to keep the prompt open.
+- How to size `Pool::Homes` and `Pool::Codes`.
+
+See [`docs/release/v0.6.1.md`](./docs/release/v0.6.1.md).
+
+---
+
 ## [0.6.0] - 2026-12-30
 
 Update if strangers can reach your login page.
