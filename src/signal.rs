@@ -77,15 +77,22 @@ pub enum SignalKind {
     /// A known browser went past its own allowance and signs in the normal
     /// way for a while (a copied cookie, or a forgotten password).
     DevicePaused,
-    /// Nine in ten of at least a hundred sign-in requests in 15 minutes came
-    /// from one address:
-    /// the address is likely a proxy's, and
+    /// Nine in ten of at least fifty sign-in requests in 15 minutes came
+    /// from one address: the address is likely a proxy's, and
     /// [`PeerTrust::Real`](crate::PeerTrust::Real) is set wrongly. Check the
     /// proxy settings.
     AddressShared,
     /// The gate was built without [`PeerTrust::Real`](crate::PeerTrust::Real):
     /// the limits by address are off. Reported once, when the gate is built.
+    /// Also reported once with `PeerTrust::Real` when a sign-in comes
+    /// without a client address, or with an unspecified or loopback one (a
+    /// proxy in front that doesn't pass the address on): such sign-ins
+    /// share one ration.
     AddressesNotTrusted,
+    /// The sign-in limits' store was full and had to drop a count that was
+    /// still running. Reported at most once an hour. Give it more room, or
+    /// look for somebody filling it on purpose (many sign-ups, many names).
+    ThrottleFull,
     /// A wrong second-factor code.
     FactorFailed,
     /// A second-factor code or challenge used twice.
@@ -94,6 +101,11 @@ pub enum SignalKind {
     /// after too many wrong codes. Whoever got there knew the password:
     /// tell the owner "somebody has your password, change it".
     CodeStepLocked,
+    /// A sign-in prompt used up all its codes, every one wrong, after a
+    /// right password. Whoever it was knew the password, or the owner
+    /// mistyped three times: tell the owner "if this wasn't you, change
+    /// your password".
+    WrongCodes,
     /// A passkey ceremony refused.
     PasskeyFailed,
     /// A passkey's signature counter went backwards (a cloned key).
@@ -138,10 +150,12 @@ impl SignalKind {
             Self::DevicePaused => 1108,
             Self::AddressShared => 1109,
             Self::AddressesNotTrusted => 1110,
+            Self::ThrottleFull => 1111,
             Self::FactorFailed => 1201,
             Self::FactorReplayed => 1202,
             Self::PasskeyFailed => 1203,
             Self::CodeStepLocked => 1205,
+            Self::WrongCodes => 1206,
             Self::PasskeyCloned => 1204,
             Self::BannedSession => 1301,
             Self::AccessDenied => 1401,
@@ -173,10 +187,12 @@ impl SignalKind {
             Self::DevicePaused => "auth.signin.device_paused",
             Self::AddressShared => "auth.signin.address_shared",
             Self::AddressesNotTrusted => "auth.config.addresses_not_trusted",
+            Self::ThrottleFull => "auth.config.throttle_full",
             Self::FactorFailed => "auth.factor.failed",
             Self::FactorReplayed => "auth.factor.replay",
             Self::PasskeyFailed => "auth.passkey.failed",
             Self::CodeStepLocked => "auth.factor.locked",
+            Self::WrongCodes => "auth.factor.wrong_codes",
             Self::PasskeyCloned => "auth.passkey.cloned",
             Self::BannedSession => "auth.session.banned",
             Self::AccessDenied => "access.denied",
@@ -199,6 +215,7 @@ impl SignalKind {
             Self::AccountLocked
             | Self::AddressShared
             | Self::AddressesNotTrusted
+            | Self::ThrottleFull
             | Self::BannedSession
             | Self::SignInBlocked
             | Self::AccessDenied => Category::Policy,
@@ -211,7 +228,7 @@ impl SignalKind {
     #[must_use]
     pub const fn score(self) -> u16 {
         match self {
-            Self::AddressShared | Self::AddressesNotTrusted => 0,
+            Self::AddressShared | Self::AddressesNotTrusted | Self::ThrottleFull => 0,
             Self::UnknownSession
             | Self::ExpiredSession
             | Self::RetiredKeyToken
@@ -227,7 +244,9 @@ impl SignalKind {
             | Self::SourcePaused
             | Self::NameUnderPressure => 10,
             Self::ClientChanged | Self::FactorReplayed | Self::DevicePaused => 15,
-            Self::ReplayedToken | Self::BannedSession | Self::CodeStepLocked => 30,
+            Self::ReplayedToken | Self::BannedSession | Self::CodeStepLocked | Self::WrongCodes => {
+                30
+            }
             Self::ForgedToken | Self::PasskeyCloned | Self::CsrfForged => 40,
         }
     }
@@ -251,9 +270,12 @@ impl SignalKind {
             | Self::CsrfRejected
             | Self::SourcePaused
             | Self::NameUnderPressure
-            | Self::AddressShared => 40,
+            | Self::AddressShared
+            | Self::ThrottleFull => 40,
             Self::ClientChanged | Self::FactorReplayed | Self::DevicePaused => 55,
-            Self::ReplayedToken | Self::BannedSession | Self::CodeStepLocked => 75,
+            Self::ReplayedToken | Self::BannedSession | Self::CodeStepLocked | Self::WrongCodes => {
+                75
+            }
             Self::ForgedToken | Self::PasskeyCloned | Self::CsrfForged => 85,
         }
     }

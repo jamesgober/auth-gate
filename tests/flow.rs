@@ -756,7 +756,7 @@ fn change_password_ends_sessions() {
         .unwrap();
     let (_, token) = signed_in(&w, "a@x.io");
     w.gate
-        .change_password(user, "another long password")
+        .change_password(user, "another long password", &Presented::new())
         .unwrap();
     assert!(matches!(auth(&w, &token), Authentication::Guest(_)));
     assert!(matches!(

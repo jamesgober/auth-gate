@@ -130,10 +130,14 @@ fn a_right_password_never_clears_the_address_count() {
         }
     }
     assert_eq!(checked, limit, "the address count kept every failure");
+    // Another account from that address is refused. The stranger's own
+    // account remembers the address, which has its own allowance.
+    account(&w, "other@x.io");
     assert_eq!(
-        reason(w.gate.sign_in("mine@x.io", PW, &stranger)),
+        reason(w.gate.sign_in("other@x.io", PW, &stranger)),
         Some(FailureReason::Throttled)
     );
+    assert_eq!(reason(w.gate.sign_in("mine@x.io", PW, &stranger)), None);
 }
 
 #[test]
@@ -219,10 +223,15 @@ fn every_refusal_reads_the_same_even_for_a_right_password() {
 fn under_pressure_addresses_that_never_failed_go_first() {
     let w = world();
     account(&w, "a@x.io");
-    // A crowd, one wrong password each: the name comes under pressure.
+    // A crowd, three wrong passwords each (the third marks the address as
+    // having failed here): the name comes under pressure.
     let pressure = w.gate.throttle_policy().pressure.failures;
-    for i in 0..pressure + 1 {
-        let _ = w.gate.sign_in("a@x.io", "guess", &crowd(i));
+    let after = w.gate.throttle_policy().failed_after;
+    for _ in 0..after {
+        for i in 0..pressure + 1 {
+            let _ = w.gate.sign_in("a@x.io", "guess", &crowd(i));
+            w.clock.advance(Duration::from_secs(31));
+        }
     }
     assert!(w.signals.kinds().contains(&SignalKind::NameUnderPressure));
     w.clock.advance(Duration::from_secs(31));
@@ -368,7 +377,7 @@ fn a_cookie_is_void_after_a_password_change_and_for_other_accounts() {
     assert_eq!(with(&forged, "a@x.io", PW), Some(FailureReason::Throttled));
     assert_eq!(with(cookie.as_str().as_bytes(), "a@x.io", PW), None);
     w.gate
-        .change_password(user, "a brand new passphrase")
+        .change_password(user, "a brand new passphrase", &Presented::new())
         .unwrap();
     assert_eq!(
         with(
@@ -385,16 +394,13 @@ fn a_cookie_is_void_after_a_password_change_and_for_other_accounts() {
 struct Down;
 
 impl ThrottleStore for Down {
-    fn take(
-        &self,
-        _: &ThrottleKey,
-        _: UnixTime,
-        _: Duration,
-        _: u32,
-    ) -> Result<Option<Place>, StoreError> {
+    fn take(&self, _: &ThrottleKey, _: UnixTime, _: Duration, _: u32) -> Result<Take, StoreError> {
         Err(StoreError::Unavailable)
     }
     fn give_back(&self, _: &ThrottleKey, _: Place) -> Result<(), StoreError> {
+        Err(StoreError::Unavailable)
+    }
+    fn settle(&self, _: &ThrottleKey, _: Place) -> Result<(), StoreError> {
         Err(StoreError::Unavailable)
     }
     fn draw(&self, _: &ThrottleKey, _: UnixTime, _: Duration) -> Result<bool, StoreError> {
@@ -590,7 +596,9 @@ fn known_addresses_go_at_a_password_change_after_90_days_and_on_request() {
     let w = world();
     let user = account(&w, "a@x.io");
     assert_eq!(check(&w, "198.51.100.5", PW), None);
-    w.gate.change_password(user, new_pw).unwrap();
+    w.gate
+        .change_password(user, new_pw, &Presented::new())
+        .unwrap();
     press(&w, "a@x.io", 0);
     assert_eq!(
         check(&w, "198.51.100.6", new_pw),

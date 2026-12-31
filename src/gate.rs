@@ -913,9 +913,19 @@ impl AuthGate {
             return failed(FailureReason::WrongPassword);
         }
         self.limits.succeeded(ticket);
+        let mut account = account;
         if self.hasher.needs_rehash(&hash) {
+            // The new hash is the one the cookie and the remembered address
+            // are tied to from now on. It voids the account's other known
+            // browsers once (see `PasswordPolicy`).
             if let Ok(new) = self.hasher.hash(password) {
-                let _ = self.identities.set_password(account.user, new);
+                if self
+                    .identities
+                    .set_password(account.user, new.clone())
+                    .is_ok()
+                {
+                    account.password = Some(new);
+                }
             }
         }
         self.after_first_factor(&account, p, now)
@@ -962,24 +972,35 @@ impl AuthGate {
         }
         // A prompt accepts at most CODE_ATTEMPTS codes, across every node
         // that shares the session store.
-        let claimed = (0..CODE_ATTEMPTS).try_fold(false, |done, i| {
-            if done {
-                return Ok(true);
-            }
-            self.sessions.use_once(
+        let mut attempt = None;
+        for i in 0..CODE_ATTEMPTS {
+            match self.sessions.use_once(
                 challenge::attempt_key(&self.keys, &opened.once_key, i),
                 opened.expires,
                 now,
-            )
-        });
-        match claimed {
-            Ok(true) => {}
-            Ok(false) => {
-                self.report(SignalKind::FactorFailed, 80, p, Some(user), None, now);
-                return failed(FailureReason::Challenge);
+            ) {
+                Ok(true) => {
+                    attempt = Some(i);
+                    break;
+                }
+                Ok(false) => {}
+                Err(_) => return failed(FailureReason::Unavailable),
             }
-            Err(_) => return failed(FailureReason::Unavailable),
         }
+        let Some(attempt) = attempt else {
+            self.report(SignalKind::FactorFailed, 80, p, Some(user), None, now);
+            return failed(FailureReason::Challenge);
+        };
+        // The prompt's last code, wrong like the others: somebody has the
+        // password, or the owner mistyped three times.
+        let last = attempt + 1 == CODE_ATTEMPTS;
+        let wrong = |this: &Self| {
+            this.report(SignalKind::FactorFailed, 70, p, Some(user), None, now);
+            if last {
+                this.report(SignalKind::WrongCodes, 80, p, Some(user), None, now);
+            }
+            failed(FailureReason::WrongCode)
+        };
         // Counted before it is checked: per account, or per known browser,
         // which has its own count, so a stranger who has the password can't
         // lock the owner's browser out of this step.
@@ -992,8 +1013,12 @@ impl AuthGate {
         {
             Ok(CodeAdmission::Go(k, place)) => (k, place),
             Ok(CodeAdmission::Locked) => return failed(FailureReason::CodeStepLocked),
-            Ok(CodeAdmission::Refused) => return failed(FailureReason::Throttled),
             Err(_) => return failed(FailureReason::Unavailable),
+        };
+        // A store error after this gives the place back: no code was judged.
+        let unavailable = || {
+            self.limits.code_right(&code_key, place);
+            failed(FailureReason::Unavailable)
         };
         let step = if recovery {
             None
@@ -1004,8 +1029,8 @@ impl AuthGate {
                 .filter(|t| t.confirmed)
                 .and_then(|t| otp::totp_check(&t.secret, code, now));
             if step.is_none() {
-                self.report(SignalKind::FactorFailed, 70, p, Some(user), None, now);
-                return failed(FailureReason::WrongCode);
+                self.limits.code_wrong(&code_key, place);
+                return wrong(self);
             }
             step
         };
@@ -1014,10 +1039,11 @@ impl AuthGate {
         match self.sessions.use_once(opened.once_key, opened.expires, now) {
             Ok(true) => {}
             Ok(false) => {
+                self.limits.code_wrong(&code_key, place);
                 self.report(SignalKind::FactorReplayed, 90, p, Some(user), None, now);
                 return failed(FailureReason::Replayed);
             }
-            Err(_) => return failed(FailureReason::Unavailable),
+            Err(_) => return unavailable(),
         }
         let accepted = match step {
             Some(step) => match self.identities.advance_totp(user, step) {
@@ -1026,19 +1052,19 @@ impl AuthGate {
                     self.report(SignalKind::FactorReplayed, 80, p, Some(user), None, now);
                     false
                 }
-                Err(_) => return failed(FailureReason::Unavailable),
+                Err(_) => return unavailable(),
             },
             None => match otp::recovery_digest(&self.keys, code)
                 .map(|d| self.identities.use_recovery_code(user, &d))
             {
                 Some(Ok(true)) => true,
-                Some(Err(_)) => return failed(FailureReason::Unavailable),
+                Some(Err(_)) => return unavailable(),
                 _ => false,
             },
         };
         if !accepted {
-            self.report(SignalKind::FactorFailed, 70, p, Some(user), None, now);
-            return failed(FailureReason::WrongCode);
+            self.limits.code_wrong(&code_key, place);
+            return wrong(self);
         }
         self.limits.code_right(&code_key, place);
         SignIn::Verified(self.complete(&account, Some(now), p, now))
@@ -1176,17 +1202,108 @@ impl AuthGate {
         })?)
     }
 
-    /// Change a password and end every session of the account.
+    /// Change a password: every session of the account ends, and every
+    /// known-browser cookie and remembered address with it, except the
+    /// browser and the address this change comes from. Give the returned
+    /// [`DeviceToken`] to that browser, so the owner who changes the
+    /// password during an attack isn't a stranger to their own account
+    /// afterwards.
+    ///
+    /// Call it only after the person proved who they are: the old password,
+    /// a passkey, or a reset link sent by email. A reset by email uses this
+    /// call too. Never call it on a session alone.
     ///
     /// # Errors
     ///
-    /// As [`hash_password`](Self::hash_password), or [`AuthError::Store`].
-    pub fn change_password(&self, user: UserId, new_password: &str) -> Result<(), AuthError> {
+    /// As [`hash_password`](Self::hash_password), or [`AuthError::Store`],
+    /// or [`AuthError::Random`] for the token.
+    pub fn change_password(
+        &self,
+        user: UserId,
+        new_password: &str,
+        p: &Presented<'_>,
+    ) -> Result<DeviceToken, AuthError> {
         let hash = self.hasher.hash(new_password)?;
+        let tag = device::password_tag(&self.keys, Some(&hash));
         self.identities.set_password(user, hash)?;
-        self.sessions
-            .end_all(user, EndReason::RevokedAll, self.clock.now())?;
-        Ok(())
+        let now = self.clock.now();
+        self.sessions.end_all(user, EndReason::RevokedAll, now)?;
+        self.limits.remember(&self.keys, user, tag, p.peer, now);
+        device::issue(&self.keys, user, tag, now)
+    }
+
+    /// The known-browser cookie for somebody already signed in (the
+    /// [`Member`]'s user and session), after they type their password again: for people who were signed in when the
+    /// program moved to this version and so have no cookie yet, or who
+    /// cleared it. The address is remembered too. The password is the
+    /// proof; a session alone never gets a cookie.
+    ///
+    /// Counted like [`check_totp`](Self::check_totp): [`STEP_UP_CHECKS`]
+    /// per [`STEP_UP_PERIOD`] per account, a count of its own, right or
+    /// wrong, that never locks the account or touches its sign-in limits.
+    ///
+    /// # Errors
+    ///
+    /// A [`Failure`]: `WrongPassword`, `Locked` when the count is used up or
+    /// the account may not sign in, `Banned`, `NoPassword`, `UnknownAccount`
+    /// or `Unavailable`.
+    pub fn confirm_password(
+        &self,
+        user: UserId,
+        session: SessionId,
+        password: &str,
+        p: &Presented<'_>,
+    ) -> Result<DeviceToken, Failure> {
+        let refuse = |reason| Err(Failure { reason });
+        let now = self.clock.now();
+        let session = Some(session);
+        let account = match self.identities.account(user) {
+            Ok(Some(a)) => a,
+            Ok(None) => return refuse(FailureReason::UnknownAccount),
+            Err(_) => return refuse(FailureReason::Unavailable),
+        };
+        if account.standing.blocks_sign_in(now) {
+            self.report(SignalKind::SignInBlocked, 90, p, Some(user), session, now);
+            return refuse(if account.standing.ends_sessions(now) {
+                FailureReason::Banned
+            } else {
+                FailureReason::Locked
+            });
+        }
+        let period_ms = duration_ms(STEP_UP_PERIOD).max(1);
+        let period = now.as_millis() / period_ms;
+        let until = UnixTime::from_millis((period + 1).saturating_mul(period_ms));
+        let claimed = (0..STEP_UP_CHECKS).try_fold(false, |done, i| {
+            if done {
+                return Ok(true);
+            }
+            self.sessions.use_once(
+                challenge::confirm_key(&self.keys, user, period, i),
+                until,
+                now,
+            )
+        });
+        match claimed {
+            Ok(true) => {}
+            Ok(false) => {
+                self.report(SignalKind::SignInBlocked, 80, p, Some(user), session, now);
+                return refuse(FailureReason::Locked);
+            }
+            Err(_) => return refuse(FailureReason::Unavailable),
+        }
+        let Some(hash) = account.password.as_ref() else {
+            let _ = self.hasher.dummy_check();
+            return refuse(FailureReason::NoPassword);
+        };
+        if !self.hasher.check(hash, password.as_bytes()) {
+            self.report(SignalKind::SignInFailed, 70, p, Some(user), session, now);
+            return refuse(FailureReason::WrongPassword);
+        }
+        let tag = device::password_tag(&self.keys, Some(hash));
+        self.limits.remember(&self.keys, user, tag, p.peer, now);
+        device::issue(&self.keys, user, tag, now).map_err(|_| Failure {
+            reason: FailureReason::Unavailable,
+        })
     }
 
     /// Set an account's standing. A ban ends every session at once; other
