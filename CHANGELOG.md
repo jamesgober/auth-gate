@@ -17,9 +17,9 @@
 
 ### Changed
 
-- `confirm_password` gives each session 10 tries in its life, right or
-  wrong, on top of the account's count. Past that it refuses that session
-  with `Locked`.
+- `confirm_password` gives each session 10 wrong tries in its life, on top
+  of the account's count. Past that it refuses that session with `Locked`
+  until the person signs in again. A right password gives its place back.
 - A mistyped recovery code at sign-in leaves the prompt open, so the right
   one can follow on the same prompt, when the identity store answers
   `has_recovery_code`.

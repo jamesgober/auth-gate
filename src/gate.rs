@@ -81,7 +81,7 @@ pub const CODE_ATTEMPTS: u8 = 3;
 /// the next period; it never locks the account.
 pub const STEP_UP_CHECKS: u8 = 10;
 
-/// Password confirmations one session gets in its life, right or wrong.
+/// Wrong passwords one session gets in its life for `confirm_password`.
 const SESSION_CONFIRMS: u8 = 10;
 
 /// The period [`STEP_UP_CHECKS`] counts in.
@@ -1277,8 +1277,13 @@ impl AuthGate {
     /// Counted like [`check_totp`](Self::check_totp): [`STEP_UP_CHECKS`]
     /// per [`STEP_UP_PERIOD`] per account, a count of its own, right or
     /// wrong, that never locks the account or touches its sign-in limits.
-    /// Each session also gets 10 confirmations in its life, right or wrong,
-    /// so a stolen session is no way to guess the password.
+    /// Each session also gets 10 wrong tries in its life, so a stolen
+    /// session is no way to guess the password: past that it refuses that
+    /// session with `Locked`, and the person signs in again. A right
+    /// password gives its place back, so an owner who stays signed in can
+    /// confirm as often as the account's count allows. With the in-memory
+    /// throttle store a restart forgets these counts; a shared
+    /// [`ThrottleStore`] keeps them.
     ///
     /// # Errors
     ///
@@ -1309,27 +1314,29 @@ impl AuthGate {
                 FailureReason::Locked
             });
         }
-        // A session gets a few confirmations in its life, right or wrong: a
-        // stolen session is no way to guess the password.
-        let session_until = now + self.session.absolute;
-        let claimed = (0..SESSION_CONFIRMS).try_fold(false, |done, i| {
-            if done {
-                return Ok(true);
-            }
-            self.sessions.use_once(
-                challenge::confirm_session_key(&self.keys, user, &id, i),
-                session_until,
-                now,
-            )
-        });
-        match claimed {
-            Ok(true) => {}
-            Ok(false) => {
+        // A session gets a few wrong passwords in its life, so a stolen
+        // session is no way to guess the password. The session's count goes
+        // first, so a used-up session can't eat the account's; a right
+        // password, or a try nothing judged, gives its place back.
+        let (count, place) = match self.limits.admit_confirm(
+            &self.keys,
+            user,
+            id.as_bytes(),
+            self.session.absolute,
+            u32::from(SESSION_CONFIRMS),
+            now,
+        ) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
                 self.report(SignalKind::SignInBlocked, 90, p, Some(user), session, now);
                 return refuse(FailureReason::Locked);
             }
             Err(_) => return refuse(FailureReason::Unavailable),
-        }
+        };
+        let back = |reason| {
+            self.limits.code_right(&count, place);
+            Err(Failure { reason })
+        };
         let period_ms = duration_ms(STEP_UP_PERIOD).max(1);
         let period = now.as_millis() / period_ms;
         let until = UnixTime::from_millis((period + 1).saturating_mul(period_ms));
@@ -1347,18 +1354,20 @@ impl AuthGate {
             Ok(true) => {}
             Ok(false) => {
                 self.report(SignalKind::SignInBlocked, 80, p, Some(user), session, now);
-                return refuse(FailureReason::Locked);
+                return back(FailureReason::Locked);
             }
-            Err(_) => return refuse(FailureReason::Unavailable),
+            Err(_) => return back(FailureReason::Unavailable),
         }
         let Some(hash) = account.password.as_ref() else {
             let _ = self.hasher.dummy_check();
-            return refuse(FailureReason::NoPassword);
+            return back(FailureReason::NoPassword);
         };
         if !self.hasher.check(hash, password.as_bytes()) {
+            self.limits.settle(&count, place);
             self.report(SignalKind::SignInFailed, 70, p, Some(user), session, now);
             return refuse(FailureReason::WrongPassword);
         }
+        self.limits.code_right(&count, place);
         let tag = device::password_tag(&self.keys, Some(hash));
         self.limits.remember(&self.keys, user, tag, p.peer, now);
         device::issue(&self.keys, user, tag, now).map_err(|_| Failure {

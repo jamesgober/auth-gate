@@ -260,6 +260,9 @@ pub enum ThrottleKind {
     /// Passkey proofs for one action of one account (places; a right one
     /// gives its place back).
     ActionProofs,
+    /// Wrong passwords in one signed-in session, for `confirm_password`
+    /// (places; a right one gives its place back).
+    SessionConfirms,
 }
 
 /// Which bounded map a key lives in, so keys that anybody can make up never
@@ -285,11 +288,14 @@ pub enum Pool {
     /// lose the allowance of a known address until they sign in again. A
     /// known browser and a passkey still get in.
     Homes,
-    /// Codes at sign-in. Only somebody with the password makes these.
+    /// Codes at sign-in, and password confirmations in signed-in sessions.
+    /// Only somebody with the password, or signed in, makes these.
     ///
     /// Size it for the accounts with an authenticator that sign in within
-    /// an hour. When it is full, a count that was pushed out starts over,
-    /// and [`ThrottleStore::crowded`] says so.
+    /// an hour, plus the sessions that confirm a password within their
+    /// life. When it is full, a count that was pushed out starts over, and
+    /// [`ThrottleStore::crowded`] says so; a session whose confirmations
+    /// were all right holds no places and goes first.
     Codes,
 }
 
@@ -1734,10 +1740,47 @@ impl Limits {
             Some(Subject::Account(user)),
             &[],
         );
-        Ok(match self.store.take(&k, now, window, limit)? {
-            Take::Place(place) => Some((k, place)),
+        self.take_place(&k, window, limit, now)
+    }
+
+    /// A place for a password confirmation in one session of `user`, or
+    /// `None` past `limit` wrong ones in `window` (the session's longest
+    /// life). Give it back unless the password was wrong.
+    pub(crate) fn admit_confirm(
+        &self,
+        keys: &GateKeys,
+        user: UserId,
+        session: &[u8],
+        window: Duration,
+        limit: u32,
+        now: UnixTime,
+    ) -> Result<Option<(ThrottleKey, Place)>, StoreError> {
+        let k = key(
+            keys,
+            ThrottleKind::SessionConfirms,
+            Pool::Codes,
+            Some(Subject::Account(user)),
+            session,
+        );
+        self.take_place(&k, window, limit, now)
+    }
+
+    fn take_place(
+        &self,
+        k: &ThrottleKey,
+        window: Duration,
+        limit: u32,
+        now: UnixTime,
+    ) -> Result<Option<(ThrottleKey, Place)>, StoreError> {
+        Ok(match self.store.take(k, now, window, limit)? {
+            Take::Place(place) => Some((*k, place)),
             Take::Full { .. } => None,
         })
+    }
+
+    /// A wrong answer: its place stays.
+    pub(crate) fn settle(&self, k: &ThrottleKey, place: Place) {
+        let _ = self.store.settle(k, place);
     }
 
     /// A right code gives its place back.
