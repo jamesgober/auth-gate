@@ -606,7 +606,8 @@ impl Cap {
     /// have taken it and is the first of its kind among those who could is
     /// passed over once more; one that could and isn't first starts again
     /// from none. A new account's place counts only against other new
-    /// accounts.
+    /// accounts, and a place for a waiter's own account (its other try,
+    /// from another tab) doesn't count against it at all.
     ///
     /// For a place handed to waiter `taker` it also counts, for each waiter
     /// of the same kind who could have taken it, whether it came first: a
@@ -624,6 +625,7 @@ impl Cap {
         let firsts: Vec<(u64, bool)> = fits
             .iter()
             .filter(|w| !claim.sign_up() || w.claim.sign_up())
+            .filter(|w| claim.account.is_none() || w.claim.account != claim.account)
             .map(|w| {
                 let mine = Self::order(s, w, now);
                 // The one taking the place has left the line already: a
@@ -1864,6 +1866,9 @@ mod tests {
             SignUp,
             KnownBare,
             PlainBare,
+            /// A known browser of the one account that tries again and
+            /// again, from this address: known while it has a first place.
+            Same(u8),
         }
 
         /// One thing that happens: a try comes, a place is freed, a waiter
@@ -1928,6 +1933,9 @@ mod tests {
             /// that have none) when they came.
             overflow: Vec<u64>,
             fresh: Vec<u64>,
+            /// Each client waiting in the other lane, not a new account:
+            /// its rank by the model's own record, fixed when it came.
+            rank: Vec<(u64, Option<Instant>)>,
         }
 
         struct World<'a> {
@@ -1965,6 +1973,22 @@ mod tests {
         /// The network a client's asks count for, as the rules say it:
         /// the IPv6 /48, or the IPv4 address. Worked out here, not by
         /// the code under test.
+        /// The account of `Who::Same`.
+        const SAME: UserId = UserId::from_u128(999_999);
+
+        /// When `claim`'s network last asked, if lately: the model's own
+        /// record.
+        fn rank_of(n: &Node, claim: Claim) -> Option<Instant> {
+            net(claim)
+                .and_then(|k| n.asked.get(&k))
+                .and_then(|times| times.iter().max().copied())
+        }
+
+        /// `RECENT` before `now`: ahead of every network that asked lately.
+        fn past(now: Instant) -> Instant {
+            now.checked_sub(RECENT).unwrap_or(now)
+        }
+
         fn net(claim: Claim) -> Option<[u8; 17]> {
             if claim.client() {
                 claim.wide.or(claim.near)
@@ -2048,6 +2072,10 @@ mod tests {
                     }
                     Who::KnownBare => with(bare),
                     Who::PlainBare => bare,
+                    Who::Same(a) => Claim {
+                        account: Some(SAME),
+                        ..near(a)
+                    },
                 }
             }
 
@@ -2071,17 +2099,29 @@ mod tests {
                         let claim = self.claim(&mut n.s, who, now);
                         // A new account of its own, or one with a first
                         // place left: a known browser when it comes.
-                        let known = matches!(who, Who::Known(_) | Who::Tired(_) | Who::KnownBare);
-                        let owed = !known && self.door_owed(n, claim);
+                        let known = matches!(who, Who::Known(_) | Who::Tired(_) | Who::KnownBare)
+                            || matches!(who, Who::Same(_)) && has_first(&n.s, SAME, now);
+                        let owed = if known {
+                            self.door_owed_known(n, claim, now)
+                        } else {
+                            self.door_owed(n, claim)
+                        };
                         let fresh = net(claim).is_none_or(|k| !n.asked.contains_key(&k));
+                        let mine = rank_of(n, claim);
                         match self.cap.arrive(&mut n.s, claim, now) {
                             Arrival::In(_) => self.ends[0] += 1,
                             Arrival::Waits(id, _, false) if claim.client() => {
                                 self.ends[1] += 1;
                                 if known {
                                     n.overflow.push(id);
-                                } else if fresh {
-                                    n.fresh.push(id);
+                                    n.rank.push((id, Some(mine.unwrap_or_else(|| past(now)))));
+                                } else {
+                                    if fresh {
+                                        n.fresh.push(id);
+                                    }
+                                    if !claim.sign_up() {
+                                        n.rank.push((id, mine));
+                                    }
                                 }
                             }
                             Arrival::Waits(..) => self.ends[1] += 1,
@@ -2089,7 +2129,11 @@ mod tests {
                                 self.ends[2] += 1;
                                 if owed {
                                     self.fault(
-                                        "turned away while somebody behind it holds a seat",
+                                        if known {
+                                            "a known browser refused while one ranked behind it waits"
+                                        } else {
+                                            "turned away while somebody behind it holds a seat"
+                                        },
                                         path,
                                         from,
                                     );
@@ -2187,6 +2231,7 @@ mod tests {
                 let waiting: Vec<u64> = n.s.waiting.iter().map(|w| w.id).collect();
                 n.overflow.retain(|id| waiting.contains(id));
                 n.fresh.retain(|id| waiting.contains(id));
+                n.rank.retain(|(id, _)| waiting.contains(id));
                 for &(first, client, fits) in &n.s.takes[takes..] {
                     if client {
                         n.run = if first && fits { n.run + 1 } else { 0 };
@@ -2228,6 +2273,25 @@ mod tests {
                 }
                 lane.iter()
                     .any(|w| !w.claim.sign_up() && !n.fresh.contains(&w.id))
+            }
+
+            /// Whether a known browser must get a seat in the other lane if
+            /// the known lane has no room for it: it ranks there by when its
+            /// network last asked, or, if that wasn't lately, ahead of every
+            /// network that did. So it is owed a seat while its shares there
+            /// have room and somebody waiting there, not a new account,
+            /// ranks behind it. From the model's own record of asks.
+            fn door_owed_known(&self, n: &Node, claim: Claim, now: Instant) -> bool {
+                let c = &self.cap.cap;
+                if !claim.addressed() || c.wait.is_zero() {
+                    return false;
+                }
+                let (near, wide) = self.cap.in_line_at(&n.s, claim, false);
+                if near >= c.line_share() || wide >= c.line_share() {
+                    return false;
+                }
+                let mine = Some(rank_of(n, claim).unwrap_or_else(|| past(now)));
+                n.rank.iter().any(|&(_, r)| r > mine)
             }
 
             fn check(&mut self, n: &Node, path: &[Step], from: &str) {
@@ -2327,8 +2391,10 @@ mod tests {
                 let tag = |c: &Claim| {
                     let near = c.near.map_or(0, |x| u64::from(x[1]));
                     let wide = c.wide.map_or(0, |x| u64::from(x[1]));
-                    ((near * 256 + wide) * 4 + u64::from(c.account.is_some()) * 2)
-                        + u64::from(c.sign_up())
+                    (((near * 256 + wide) * 4 + u64::from(c.account.is_some()) * 2)
+                        + u64::from(c.sign_up()))
+                        * 2
+                        + u64::from(c.account == Some(SAME))
                 };
                 let recent = |t: Instant| now.duration_since(t) < RECENT;
                 let mut times: Vec<Instant> =
@@ -2353,7 +2419,14 @@ mod tests {
                         2
                     }
                 };
-                let mut key = vec![u64::from(n.run.min(3)), u64::from(s.known_in_a_row.min(2))];
+                // The account that tries again and again: how many first
+                // places it has left.
+                let same = s.used_up.get(&SAME).map_or(3, class);
+                let mut key = vec![
+                    u64::from(n.run.min(3)),
+                    u64::from(s.known_in_a_row.min(2)),
+                    same,
+                ];
                 let mut holding: Vec<u64> = s
                     .holding
                     .iter()
@@ -2376,6 +2449,11 @@ mod tests {
                         w.before.as_ref().map_or(0, r),
                         u64::from(n.overflow.contains(&w.id)),
                         u64::from(n.fresh.contains(&w.id)),
+                        n.rank
+                            .iter()
+                            .find(|(id, _)| *id == w.id)
+                            .and_then(|(_, t)| t.as_ref())
+                            .map_or(0, r),
                         used.map_or(0, r),
                         used.map_or(3, class),
                         u64::from(s.over.get(&w.id).copied().unwrap_or(0).min(9)),
@@ -2482,6 +2560,7 @@ mod tests {
                 asked: HashMap::new(),
                 overflow: Vec::new(),
                 fresh: Vec::new(),
+                rank: Vec::new(),
             };
             let mut starts = Vec::new();
             for steps in &set.starts {
@@ -2606,6 +2685,7 @@ mod tests {
             SignUp,
             KnownBare,
             PlainBare,
+            Same(1),
         ];
         if wide {
             who.extend([Known(3), Tired(2), Known(11), Plain(11), Plain(12)]);
@@ -2634,6 +2714,29 @@ mod tests {
     /// any limit is passed, if any limit is never reached, or if a try
     /// never goes in, waits, is refused or pushed out, or the others never
     /// have their turn.
+    /// Many places and a long line, by random walks only: 8 places, 16 in
+    /// each lane, and walks long enough to fill them. No limit has to be
+    /// reached here, but none may be passed.
+    #[test]
+    fn eight_places_and_a_long_line_keep_the_rules() {
+        let mut set = setting(8, 0, 16, false);
+        set.steps = 0;
+        set.walk = 200;
+        set.walks = if cfg!(debug_assertions) { 200 } else { 4_000 };
+        let seen = rules::run(&set);
+        println!(
+            "  8 places, line 16: most passed over {:?}; most to later ones {:?}; in, in line, \
+             refused, pushed out, others' turn {:?}",
+            seen.most, seen.later, seen.ends
+        );
+        assert!(seen.faults.is_empty(), "{}", seen.faults.join("\n"));
+        assert!(
+            seen.ends[2] > 0 && seen.ends[3] > 0,
+            "the line never filled: {:?}",
+            seen.ends
+        );
+    }
+
     #[test]
     fn every_order_of_tries_keeps_the_rules() {
         let mut report = Vec::new();

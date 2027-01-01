@@ -10,6 +10,7 @@ CAP = pathlib.Path("src/cap.rs")
 
 TURNED_AWAY = "turned away while somebody behind it holds a seat"
 FROM_FRESH = "a known browser took a place in the other lane from somebody fresh"
+KNOWN_REFUSED = "a known browser refused while one ranked behind it waits"
 
 # (what, the code as it is, the code with the fault, the model's message
 # that must come with it). A plant of several changes gives lists.
@@ -61,6 +62,12 @@ PLANTS = [
         "            mine = Some(mine.unwrap_or_else(|| now.checked_sub(RECENT).unwrap_or(now)));\n",
         "",
         FROM_FRESH,
+    ),
+    (
+        "a known browser past the known lane pushes nobody out",
+        "} else if others >= line && !Self::push_last(s, false, mine) {",
+        "} else if others >= line && (claim.account.is_some() || !Self::push_last(s, false, mine)) {",
+        KNOWN_REFUSED,
     ),
     (
         "ranks that age in line, as the order was before",
