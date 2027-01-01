@@ -2086,7 +2086,9 @@ mod tests {
         pub(super) fn run(set: &Setting) -> Seen {
             let cap = Cap::new(HashCap::new(set.places).kept(set.kept).line(set.line));
             assert!(
-                set.later.iter().all(|s| Duration::from_secs(*s) > cap.cap.wait),
+                set.later
+                    .iter()
+                    .all(|s| Duration::from_secs(*s) > cap.cap.wait),
                 "a clock step must be longer than the wait"
             );
             let mut world = World {
