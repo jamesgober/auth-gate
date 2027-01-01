@@ -40,13 +40,61 @@ struct Log {
     holds: Vec<(Instant, Instant)>,
     gives: Vec<Duration>,
     honest: Vec<(Instant, Instant)>,
+    /// Every honest try from call to answer, and whether it got a place.
+    asked: Vec<(Instant, Instant, bool)>,
+    /// Which holds were honest ones.
+    honest_holds: Vec<Instant>,
 }
 
 static LOG: std::sync::Mutex<Log> = std::sync::Mutex::new(Log {
     holds: Vec::new(),
     gives: Vec::new(),
     honest: Vec::new(),
+    asked: Vec::new(),
+    honest_holds: Vec::new(),
 });
+
+/// For a slow or refused honest try: what the places did between its call
+/// and its answer. The other tries' places that began in that time (ms
+/// after the call), and for how long fewer than `places` were held by
+/// others, so a place stood open to it.
+fn timeline(places: usize) {
+    let log = log();
+    for &(start, end, got) in &log.asked {
+        let w = end - start;
+        let others: Vec<(Instant, Instant)> = log
+            .holds
+            .iter()
+            .filter(|(a, _)| !log.honest_holds.contains(a))
+            .copied()
+            .collect();
+        let began: Vec<u128> = others
+            .iter()
+            .filter(|(a, _)| *a >= start && *a <= end)
+            .map(|(a, _)| (*a - start).as_millis())
+            .collect();
+        if got && w < HASH * 3 && began.len() <= 2 {
+            continue;
+        }
+        // Sample every millisecond: how many places others held.
+        let mut open = Duration::ZERO;
+        let mut t = start;
+        while t < end {
+            let held = others.iter().filter(|(a, b)| *a <= t && t < *b).count();
+            if held < places {
+                open += Duration::from_millis(1);
+            }
+            t += Duration::from_millis(1);
+        }
+        println!(
+            "  TIMELINE {} after {} ms: others' places began at {began:?} ms; fewer than {places} \
+             held by others for {} ms of it",
+            if got { "got in" } else { "BUSY" },
+            w.as_millis(),
+            open.as_millis()
+        );
+    }
+}
 
 thread_local! {
     static HONEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -111,6 +159,9 @@ fn hold(slot: HashSlot<'_>, start: Instant, got: Instant) {
     let mut log = log();
     log.holds.push((got, hashed));
     log.gives.push(give);
+    if HONEST.get() {
+        log.honest_holds.push(got);
+    }
     if HONEST.get() && got > start {
         log.honest.push((start, got));
     }
@@ -141,6 +192,9 @@ fn hash_from(l: &SignInLimits, p: &Presented<'_>) -> Option<Duration> {
     let start = Instant::now();
     let slot = l.hash_slot(p);
     let got = Instant::now();
+    if HONEST.get() {
+        log().asked.push((start, got, slot.is_ok()));
+    }
     match slot {
         Ok(slot) => {
             hold(slot, start, got);
@@ -330,6 +384,7 @@ fn a_flood_that_never_pauses_keeps_no_place_from_being_given_back() {
     let waits = known_among_made_up(&l, Duration::ZERO);
     let (busy, longest) = report("made-up addresses without a pause, known browsers", &waits);
     let record = seen();
+    timeline(2);
     assert_eq!(busy, 0, "a known browser was refused");
     assert!(
         record.longest_give < HASH / 2,
@@ -621,9 +676,12 @@ fn cookies(l: &SignInLimits, first: u32, n: u32) -> Vec<String> {
 /// signing in gives nothing back.
 fn sign_in_from(l: &SignInLimits, p: &Presented<'_>) -> Option<Duration> {
     let start = Instant::now();
-    let slot = l.hash_slot(p).ok()?;
+    let slot = l.hash_slot(p);
     let got = Instant::now();
-    hold(slot, start, got);
+    if HONEST.get() {
+        log().asked.push((start, got, slot.is_ok()));
+    }
+    hold(slot.ok()?, start, got);
     Some(got - start)
 }
 
@@ -689,12 +747,17 @@ fn a_thousand_accounts(many_addresses: bool) {
         "one address"
     };
     let strangers = flood_of(&l, 50, next, || {
-        one_by_one(&l, &new_browsers(20), hash_from)
+        HONEST.set(true);
+        let w = one_by_one(&l, &new_browsers(20), hash_from);
+        HONEST.set(false);
+        w
     });
     let (busy, longest) = report(
         &format!("1,000 accounts, {label}: new browsers"),
         &strangers,
     );
+    timeline(2);
+    log().asked.clear();
     // From many fresh addresses, once each account's first try is used
     // up, this is a flood of new addresses: new browsers can't be told
     // from it (said in the docs).
@@ -706,11 +769,17 @@ fn a_thousand_accounts(many_addresses: bool) {
         .iter()
         .map(|c| Presented::new().peer(addr(77)).device(Some(c.as_bytes())))
         .collect();
-    let known = flood_of(&l, 50, next, || one_by_one(&l, &me, sign_in_from));
+    let known = flood_of(&l, 50, next, || {
+        HONEST.set(true);
+        let w = one_by_one(&l, &me, sign_in_from);
+        HONEST.set(false);
+        w
+    });
     let (busy, longest) = report(
         &format!("1,000 accounts, {label}: an honest known browser"),
         &known,
     );
+    timeline(2);
     assert_eq!(busy, 0);
     assert!(longest < Duration::from_secs(1), "{longest:?}");
 }
