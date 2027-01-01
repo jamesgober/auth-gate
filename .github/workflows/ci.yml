@@ -38,6 +38,19 @@ jobs:
       - name: Test
         run: cargo test --all-features
         timeout-minutes: 30
+      - name: Sixteen known browsers, 20 times
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          failed=0
+          for i in $(seq 1 20); do
+            echo "run $i"
+            cargo test --all-features --test hash_cap -- --exact --nocapture \
+              strangers_get_a_place_while_known_browsers_keep_coming || failed=$((failed + 1))
+          done
+          echo "$failed of 20 failed"
+          test "$failed" -eq 0
+        timeout-minutes: 30
       - name: Doc
         run: cargo doc --no-deps --all-features
         env:
@@ -67,7 +80,7 @@ jobs:
           done
 
   loom:
-    name: Loom (session store model)
+    name: Loom (session store and hash cap models)
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: "--cfg loom"
@@ -77,6 +90,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Model check
         run: cargo test --release --test loom
+
+  rules:
+    name: Hash cap rules (model and planted faults, release)
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: The rules model
+        run: cargo test --release --lib every_order_of_tries_keeps_the_rules -- --nocapture
+        timeout-minutes: 20
+      - name: Thirty people behind one address, sixteen known browsers in a circle
+        run: cargo test --release --lib -- --nocapture thirty_people_behind_one_address sixteen_known_browsers_in_a_circle
+        timeout-minutes: 10
+      - name: Each planted fault is caught
+        run: python3 .github/planted-faults.py
+        timeout-minutes: 60
 
   limits:
     name: Sign-in limits (a simulated day, release)

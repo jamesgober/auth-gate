@@ -142,6 +142,29 @@ pub(crate) struct Known {
     pub(crate) id: [u8; 16],
 }
 
+/// The account a cookie names, checked by its signature and age alone: for
+/// the hash cap's kept places, before any lookup. A cookie from before a
+/// password change passes this too.
+pub(crate) fn peek(keys: &GateKeys, text: &[u8], now: UnixTime) -> Option<UserId> {
+    if text.len() > 2 * RAW_LEN {
+        return None;
+    }
+    let mut raw = [0u8; RAW_LEN];
+    codec::b64_decode_into(text, &mut raw)?;
+    if raw[0] != VERSION || !crypt_io::Tag::new(tag(keys, &raw[..HEAD_LEN])).ct_eq(&raw[HEAD_LEN..])
+    {
+        return None;
+    }
+    let mut t = [0u8; 8];
+    t.copy_from_slice(&raw[33..41]);
+    if now >= UnixTime::from_millis(u64::from_be_bytes(t)) + DEVICE_TTL {
+        return None;
+    }
+    let mut u = [0u8; 16];
+    u.copy_from_slice(&raw[1..17]);
+    Some(UserId::from_u128(u128::from_be_bytes(u)))
+}
+
 /// Check a presented cookie against the account it is used for: signature,
 /// account, password and age. `None` for anything else, quietly: a browser
 /// without a good cookie simply signs in the normal way.

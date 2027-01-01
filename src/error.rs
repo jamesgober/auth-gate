@@ -40,6 +40,9 @@ impl std::error::Error for StoreError {}
 pub enum AuthError {
     /// A store failed.
     Store(StoreError),
+    /// Too many password hashes at once: no place came free (see
+    /// [`HashCap`](crate::HashCap)). Nothing was changed; try again.
+    Busy,
     /// The OS random source failed.
     Random,
     /// A cryptographic primitive failed (bad parameters, never a mismatch).
@@ -63,6 +66,7 @@ impl fmt::Display for AuthError {
             Self::InvalidInput(what) => write!(f, "invalid {what}"),
             Self::PayloadTooLarge => f.write_str("session payload too large"),
             Self::SessionsLeft(e) => write!(f, "password changed, sessions not ended: {e}"),
+            Self::Busy => f.write_str(crate::cap::BUSY_MESSAGE),
         }
     }
 }
