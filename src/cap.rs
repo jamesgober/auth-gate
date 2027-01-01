@@ -184,6 +184,11 @@ impl HashCap {
     /// lanes of waiters. A pool that runs sign-ins needs more threads than
     /// this, or waiters fill it before the cap can choose. At most 24 with
     /// the default on any machine; 0 for [`none`](Self::none).
+    ///
+    /// A server of your own needs three things in front of sign-in: a fixed
+    /// pool of threads that call it, each request read and parsed before the
+    /// call, and every `Busy` answer sent back before that connection asks
+    /// again.
     #[must_use]
     pub const fn threads(&self) -> usize {
         if self.places == u16::MAX {
@@ -899,6 +904,7 @@ pub(crate) fn retry_pause() -> Duration {
 /// held twice.
 #[cfg(loom)]
 #[doc(hidden)]
+#[allow(clippy::expect_used)]
 pub fn model_hand_over_against_time_out() {
     let cap = Arc::new(Cap::new(HashCap::new(2)));
     let one = cap.acquire(test_claim(1)).expect("a place");
@@ -909,7 +915,7 @@ pub fn model_hand_over_against_time_out() {
     let other = Arc::clone(&cap);
     let freeing = loom::thread::spawn(move || other.free(claim, known));
     let line = InLine {
-        cap: &*cap,
+        cap: &cap,
         s: None,
         id,
         claim: test_claim(3),
@@ -966,7 +972,7 @@ mod tests {
 
     use super::test_claim as at;
 
-    fn line<'a>(cap: &'a Cap, id: u64, wake: Arc<Condvar>, claim: Claim) -> InLine<'a> {
+    fn line(cap: &Cap, id: u64, wake: Arc<Condvar>, claim: Claim) -> InLine<'_> {
         InLine {
             cap,
             s: None,
