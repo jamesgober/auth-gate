@@ -732,6 +732,54 @@ impl Cap {
         );
     }
 
+    /// Before a sign-in's body is read, under the lock: whether a try with
+    /// no account of its own would be refused even from a new address. If
+    /// so, the try counts as having asked, as a refusal in
+    /// [`arrive`](Self::arrive) does. Tries with an account, new accounts
+    /// and a cap that is off always go on.
+    pub(crate) fn refuse_early(&self, claim: Claim) -> bool {
+        if self.off() || claim.account.is_some() || claim.sign_up() {
+            return false;
+        }
+        let mut s = self.enter();
+        let now = Instant::now();
+        if !self.full_for_fresh(&s, now) {
+            return false;
+        }
+        if let Some(n) = claim.network() {
+            make_room(&mut s.tried, |t| now.duration_since(t) >= RECENT);
+            s.tried.insert(n, now);
+        }
+        true
+    }
+
+    /// Whether somebody signing in from an address that holds nothing,
+    /// waits nowhere and hasn't asked lately would be refused: no place
+    /// for it, and no seat in the other lane, which is full of waiters it
+    /// can't push out (everybody there is fresh too, or a new account).
+    /// Such a try ranks first among the others, so anybody else would be
+    /// refused as well.
+    fn full_for_fresh(&self, s: &State, now: Instant) -> bool {
+        let fresh = Claim {
+            account: None,
+            near: None,
+            wide: None,
+            each: 0,
+        };
+        if self.room(s, fresh, false) && self.turn(s, now).is_none() {
+            return false;
+        }
+        if self.cap.wait.is_zero() {
+            return true;
+        }
+        let others = s.waiting.iter().filter(|w| !w.known).count();
+        others >= usize::from(self.cap.line)
+            && !s
+                .waiting
+                .iter()
+                .any(|w| w.stranger() && Self::waiter_rank(w).is_some())
+    }
+
     pub(crate) fn acquire(&self, claim: Claim) -> Option<HashSlot<'_>> {
         if self.off() {
             return Some(HashSlot {
@@ -1918,6 +1966,9 @@ mod tests {
             /// How often a try went in, stood in line, was refused, was
             /// pushed out, and the others had their turn.
             pub(super) ends: [u32; 5],
+            /// How often a try without an account would have been refused
+            /// before its body was read.
+            pub(super) early: u32,
             pub(super) states: usize,
             /// Stopped at `MOST_STATES`: not finished, whatever it found.
             pub(super) stopped: bool,
@@ -1954,6 +2005,7 @@ mod tests {
             most: [u32; 3],
             later: [u32; 3],
             ends: [u32; 5],
+            early: u32,
             accounts: u128,
             roams: u32,
         }
@@ -2112,7 +2164,38 @@ mod tests {
                         };
                         let fresh = net(claim).is_none_or(|k| !n.asked.contains_key(&k));
                         let mine = rank_of(n, claim);
-                        match self.cap.arrive(&mut n.s, claim, now) {
+                        // Refused before its body is read: only where
+                        // somebody new would be refused too, and this try
+                        // is refused by the cap itself.
+                        let early = claim.client()
+                            && claim.account.is_none()
+                            && self.cap.full_for_fresh(&n.s, now);
+                        if early {
+                            self.early += 1;
+                            let mut t = n.s.clone();
+                            let new = Claim {
+                                account: None,
+                                near: None,
+                                wide: None,
+                                each: 0,
+                            };
+                            if !matches!(self.cap.arrive(&mut t, new, now), Arrival::Refused) {
+                                self.fault(
+                                    "refused early where somebody new gets a place or a seat",
+                                    path,
+                                    from,
+                                );
+                            }
+                        }
+                        let arrival = self.cap.arrive(&mut n.s, claim, now);
+                        if early && !matches!(arrival, Arrival::Refused) {
+                            self.fault(
+                                "refused early where the cap gives a place or a seat",
+                                path,
+                                from,
+                            );
+                        }
+                        match arrival {
                             Arrival::In(_) => self.ends[0] += 1,
                             Arrival::Waits(id, _, false) if claim.client() => {
                                 self.ends[1] += 1;
@@ -2554,6 +2637,7 @@ mod tests {
                 most: [0; 3],
                 later: [0; 3],
                 ends: [0; 5],
+                early: 0,
                 accounts: 0,
                 roams: 0,
             };
@@ -2589,6 +2673,7 @@ mod tests {
                 most: world.most,
                 later: world.later,
                 ends: world.ends,
+                early: world.early,
                 states: world.seen.len(),
                 stopped: world.stopped,
                 faults,
@@ -2739,20 +2824,21 @@ mod tests {
 
     /// The rules model on small settings, in every test run. It fails if
     /// any limit is passed, if any limit is never reached, or if a try
-    /// never goes in, waits, is refused or pushed out, or the others never
-    /// have their turn.
+    /// never goes in, waits, is refused or pushed out, is refused before
+    /// its body is read, or the others never have their turn.
     #[test]
     fn every_order_of_tries_keeps_the_rules() {
         let mut report = Vec::new();
-        let (mut most, mut ends) = ([0; 3], [0; 5]);
+        let (mut most, mut ends, mut early) = ([0; 3], [0; 5], 0);
         for (places, kept, line) in [(2, 0, 4), (2, 0, 2), (3, 0, 4)] {
             let seen = rules::run(&setting(places, kept, line, false));
             println!(
                 "  {places} places, kept {kept}, line {line}: {} states; most passed over \
                  (known, stranger, new account) {:?}; most to later ones {:?}; in, in line, \
-                 refused, pushed out, others' turn {:?}",
-                seen.states, seen.most, seen.later, seen.ends
+                 refused, pushed out, others' turn {:?}; refused early {}",
+                seen.states, seen.most, seen.later, seen.ends, seen.early
             );
+            early += seen.early;
             for (m, s) in most.iter_mut().zip(seen.most) {
                 *m = (*m).max(s);
             }
@@ -2772,6 +2858,7 @@ mod tests {
             ends.iter().all(|e| *e > 0),
             "some ending never happened: {ends:?}"
         );
+        assert!(early > 0, "no try was ever refused early");
     }
 
     /// The wider sweep for one number of places: three addresses, a /48,

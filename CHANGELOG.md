@@ -11,6 +11,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `SignInLimits::refuse_early` and `AuthGate::refuse_early`: from a sign-in's
+  headers alone, whether it would be told `Busy` even from a new address, with
+  the pause for `Retry-After`, so a web layer can answer before reading the
+  body. Never for a browser with a known-browser cookie; a refusal counts as
+  the address having asked.
+
 ---
 
 ## [0.6.4] - 2027-01-01

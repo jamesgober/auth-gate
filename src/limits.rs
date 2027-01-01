@@ -424,6 +424,25 @@ impl SignInLimits {
             .ok_or(refused(FailureReason::Busy))
     }
 
+    /// Before a sign-in's body is read: `Some(pause)` when this try would
+    /// be told `Busy` even from a new address, so a web layer can answer
+    /// `503` with the pause as `Retry-After` without reading or parsing the
+    /// request. A try with a known-browser cookie (by its signature and
+    /// age) always gets `None` and goes on to [`hash_slot`](Self::hash_slot),
+    /// as does every try while somebody new could still get a place or a
+    /// seat in line. A `Some` counts as the address having asked, like a
+    /// `Busy` from [`hash_slot`](Self::hash_slot). For signing in only: not
+    /// for new accounts or password changes.
+    #[must_use]
+    pub fn refuse_early(&self, p: &Presented<'_>) -> Option<Duration> {
+        if self.cookie_account(p).is_some() {
+            return None;
+        }
+        self.cap
+            .refuse_early(self.claim_of(None, p))
+            .then(crate::cap::retry_pause)
+    }
+
     /// A place to hash a new account's password. New accounts together
     /// hold at most half the places and wait in at most half the line, and
     /// always find that half, so sign-ups and sign-ins can't crowd each
