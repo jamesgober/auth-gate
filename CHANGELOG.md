@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+---
+
+## [0.6.5] - 2027-01-02
+
 ### Added
 
 - `SignInLimits::refuse_early` and `AuthGate::refuse_early`: from a sign-in's
@@ -18,6 +22,11 @@
   the pause for `Retry-After`, so a web layer can answer before reading the
   body. Never for a browser with a known-browser cookie; a refusal counts as
   the address having asked.
+
+### Upgrading
+
+Nothing to change. A web layer may call `refuse_early` before reading a
+sign-in's body; without it everything works as in 0.6.4.
 
 ---
 
