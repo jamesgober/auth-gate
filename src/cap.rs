@@ -158,7 +158,8 @@ impl HashCap {
         self
     }
 
-    /// How long a try waits for a place.
+    /// How long a try waits for a place, counted from when it stands in
+    /// line.
     #[must_use]
     pub const fn wait(mut self, wait: Duration) -> Self {
         self.wait = wait;
@@ -251,6 +252,7 @@ impl Claim {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Waiter {
     id: u64,
     claim: Claim,
@@ -281,6 +283,7 @@ impl Waiter {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 struct State {
     /// Who holds a place now, and whether as a known browser.
     holding: Vec<(Claim, bool)>,
@@ -303,6 +306,10 @@ struct State {
     /// others took between its joining and its own.
     #[cfg(test)]
     passed: Vec<(bool, u64)>,
+    /// Every place taken: whether it went before strangers, whether a
+    /// client's, and whether a stranger who could take it was waiting.
+    #[cfg(test)]
+    takes: Vec<(bool, bool, bool)>,
 }
 
 /// Keeps `map` below `REMEMBERED`: drops what `stale` says is over, and
@@ -511,15 +518,15 @@ impl Cap {
     /// Takes a place for `claim` (as a known browser when `known`);
     /// `first` when it goes before strangers: a known browser, or one that
     /// waits with the strangers of its address.
-    fn take(&self, s: &mut State, claim: Claim, known: bool, first: bool) -> HashSlot<'_> {
-        Self::take_place(s, claim, known, first);
-        self.slot(claim, known)
-    }
-
-    fn take_place(s: &mut State, claim: Claim, known: bool, first: bool) {
+    fn take_place(&self, s: &mut State, claim: Claim, known: bool, first: bool) {
         #[cfg(test)]
         {
             s.taken += 1;
+            let stranger_fits = s
+                .waiting
+                .iter()
+                .any(|w| w.stranger() && self.room(s, w.claim, w.known));
+            s.takes.push((first, claim.client(), stranger_fits));
         }
         if first {
             if s.waiting.iter().any(Waiter::stranger) {
@@ -552,7 +559,7 @@ impl Cap {
             let w = s.waiting.swap_remove(i);
             #[cfg(test)]
             s.passed.push((w.known, s.taken - w.joined_at));
-            Self::take_place(s, w.claim, w.known, w.known || w.vouched);
+            self.take_place(s, w.claim, w.known, w.known || w.vouched);
             s.handed.push(id);
             w.wake.notify_one();
         }
@@ -579,25 +586,49 @@ impl Cap {
         let mut s = self.enter();
         // After the lock: time spent getting it is not taken from the wait.
         let now = Instant::now();
-        let mine = Self::rank(&s, claim, now);
+        match self.arrive(&mut s, claim, now) {
+            Arrival::In(known) => {
+                drop(s);
+                Some(self.slot(claim, known))
+            }
+            Arrival::Refused => None,
+            Arrival::Waits(id, wake, known) => InLine {
+                cap: self,
+                s: Some(s),
+                id,
+                claim,
+                known,
+                wake,
+                done: false,
+            }
+            .wait(now + self.cap.wait),
+        }
+    }
+
+    /// What a try finds when it comes, under the lock: a place, `Busy`, or
+    /// a place in line. Every rule of the cap is here, with no thread and
+    /// no clock of its own, so the rules can be tested step by step.
+    fn arrive(&self, s: &mut State, claim: Claim, now: Instant) -> Arrival {
+        let mine = Self::rank(s, claim, now);
         if let Some(n) = claim.near.filter(|_| claim.client()) {
             make_room(&mut s.tried, |t| now.duration_since(t) >= RECENT);
             s.tried.insert(n, now);
         }
-        let mut known = claim.account.is_some_and(|a| has_first(&s, a, now));
+        let mut known = claim.account.is_some_and(|a| has_first(s, a, now));
         let mut vouched = false;
-        let used = used_lately(&s, claim.account, now);
+        let used = used_lately(s, claim.account, now);
         // Every try as a known browser uses one of the account's first
         // places, whatever comes of it.
         if let (true, Some(a)) = (known, claim.account) {
-            use_first(&mut s, a, now);
+            use_first(s, a, now);
         }
         // Straight in only when nobody waits who could take this place.
-        if self.room(&s, claim, known) && self.turn(&s, now).is_none() {
-            return Some(self.take(&mut s, claim, known, known));
+        if self.room(s, claim, known) && self.turn(s, now).is_none() {
+            self.take_place(s, claim, known, known);
+            return Arrival::In(known);
         }
         if self.cap.wait.is_zero() {
-            return self.refuse(&s);
+            return self.refuse(s);
         }
         // At most a share of the line per address and per /48, known
         // browsers and strangers apart. Without an address there is no
@@ -621,7 +652,7 @@ impl Cap {
             // The known browsers of its /64 or its /48 fill their share: the
             // account there that used most makes room, as often as needed.
             while known {
-                let (near, wide) = count(&s, true);
+                let (near, wide) = count(s, true);
                 if near < share && wide < share {
                     break;
                 }
@@ -633,24 +664,25 @@ impl Cap {
                         w.claim.wide == claim.wide
                     }
                 };
-                if !self.push_out_known(&mut s, same, used, now) {
+                if !self.push_out_known(s, same, used, now) {
                     // None of them used more: this try waits with the
                     // strangers of its address instead, ahead of them.
                     known = false;
                     vouched = true;
-                    if self.room(&s, claim, false) && self.turn(&s, now).is_none() {
-                        return Some(self.take(&mut s, claim, false, true));
+                    if self.room(s, claim, false) && self.turn(s, now).is_none() {
+                        self.take_place(s, claim, false, true);
+                        return Arrival::In(false);
                     }
                 }
             }
             if !known {
                 loop {
-                    let (near, wide) = count(&s, false);
+                    let (near, wide) = count(s, false);
                     if near < share && wide < share {
                         break;
                     }
-                    if !vouched || !self.push_out_stranger(&mut s, claim, near >= share) {
-                        return self.refuse(&s);
+                    if !vouched || !self.push_out_stranger(s, claim, near >= share) {
+                        return self.refuse(s);
                     }
                 }
             }
@@ -659,7 +691,7 @@ impl Cap {
         // a full known lane the account that used most makes room.
         let line = usize::from(self.cap.line);
         let mut in_known = s.waiting.iter().filter(|w| w.known_lane).count();
-        if known && in_known >= line && self.push_out_known(&mut s, |w| w.known_lane, used, now) {
+        if known && in_known >= line && self.push_out_known(s, |w| w.known_lane, used, now) {
             in_known -= 1;
         }
         let known_lane = known && in_known < line;
@@ -670,28 +702,19 @@ impl Cap {
                 // find that half.
                 let ups = s.waiting.iter().filter(|w| w.claim.sign_up()).count();
                 if ups >= self.cap.sign_up_line()
-                    || (others >= line && !self.push_out_for_sign_up(&mut s))
+                    || (others >= line && !self.push_out_for_sign_up(s))
                 {
-                    return self.refuse(&s);
+                    return self.refuse(s);
                 }
-            } else if others >= line && !self.push_out(&mut s, mine, now) {
-                return self.refuse(&s);
+            } else if others >= line && !self.push_out(s, mine, now) {
+                return self.refuse(s);
             }
         }
-        let (id, wake) = Self::join(&mut s, claim, known, known_lane, vouched, now, mine);
+        let (id, wake) = Self::join(s, claim, known, known_lane, vouched, now, mine);
         // It found no room, so it isn't handed a place here; the check says
         // so in builds with debug assertions.
-        self.check(&s);
-        InLine {
-            cap: self,
-            s: Some(s),
-            id,
-            claim,
-            known,
-            wake,
-            done: false,
-        }
-        .wait(now + self.cap.wait)
+        self.check(s);
+        Arrival::Waits(id, wake, known)
     }
 
     /// Puts a waiter in line: its id, and what wakes it alone.
@@ -742,9 +765,9 @@ impl Cap {
 
     /// A refused try can move the order (its address asked, its account
     /// used a first place), but it frees no place, so it lets nobody in.
-    fn refuse(&self, s: &State) -> Option<HashSlot<'_>> {
+    fn refuse(&self, s: &State) -> Arrival {
         self.check(s);
-        None
+        Arrival::Refused
     }
 
     /// A full line: a newcomer whose address hasn't asked lately (or asked
@@ -858,6 +881,11 @@ impl Cap {
 
     /// Frees a place under the lock, and hands it to the next in line.
     fn release(&self, s: &mut State, claim: Claim, known: bool) {
+        self.release_at(s, claim, known, Instant::now());
+    }
+
+    /// `release`, at the time given.
+    fn release_at(&self, s: &mut State, claim: Claim, known: bool, now: Instant) {
         if let Some(i) = s
             .holding
             .iter()
@@ -865,8 +893,18 @@ impl Cap {
         {
             s.holding.swap_remove(i);
         }
-        self.hand_over(s, Instant::now());
+        self.hand_over(s, now);
     }
+}
+
+/// What a try found when it came.
+enum Arrival {
+    /// A place, as a known browser or not.
+    In(bool),
+    Refused,
+    /// A place in line: its id, what wakes it, and whether it waits as a
+    /// known browser.
+    Waits(u64, Arc<Condvar>, bool),
 }
 
 /// A try waiting in line. However the wait ends (a place handed to it,
@@ -1256,5 +1294,294 @@ mod tests {
             "the stranger had no turn: {:?}",
             s.holding
         );
+    }
+
+    /// The rules alone, with no thread and no clock: from an empty cap,
+    /// every order of coming (known browsers of fresh accounts, known
+    /// browsers whose account tried a moment ago, strangers, new accounts,
+    /// at two addresses), freeing and giving up, to a depth. After every
+    /// step: no place free while somebody who could take it waits; at most
+    /// two places in a row before strangers while a stranger who could take
+    /// the place waits; no known browser refused because of a stranger;
+    /// every share holds.
+    mod rules {
+        use super::*;
+        use std::collections::HashMap;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Come {
+            Known(u8),
+            Tired(u8),
+            Stranger(u8),
+            SignUp,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Come(Come),
+            Free(usize),
+            GiveUp(usize),
+        }
+
+        struct World<'a> {
+            cap: &'a Cap,
+            base: Instant,
+            /// Each state reached, with the most steps still to go from it.
+            seen: HashMap<Vec<u64>, usize>,
+            /// The first example of each fault.
+            faults: HashMap<&'static str, String>,
+            accounts: u128,
+        }
+
+        impl World<'_> {
+            fn fault(&mut self, what: &'static str, path: &[Step]) {
+                self.faults
+                    .entry(what)
+                    .or_insert_with(|| format!("{what}: {path:?}"));
+            }
+
+            fn claim_of(&mut self, s: &mut State, c: Come, now: Instant) -> Claim {
+                self.accounts += 1;
+                let account = UserId::from_u128(self.accounts);
+                match c {
+                    Come::Known(a) => Claim {
+                        account: Some(account),
+                        ..at(a)
+                    },
+                    Come::Tired(a) => {
+                        // Its account tried a moment ago: one first place
+                        // left, and it used as much as anybody.
+                        s.used_up.insert(account, now + FIRST_BACK);
+                        Claim {
+                            account: Some(account),
+                            ..at(a)
+                        }
+                    }
+                    Come::Stranger(a) => at(a),
+                    Come::SignUp => {
+                        s.next += 1;
+                        Claim {
+                            account: None,
+                            near: None,
+                            wide: None,
+                            each: s.next,
+                        }
+                    }
+                }
+            }
+
+            fn apply(&mut self, s: &mut State, run: &mut u8, step: Step, path: &[Step]) {
+                let now = self.base + Duration::from_millis(path.len() as u64);
+                let takes = s.takes.len();
+                match step {
+                    Step::Come(c) => {
+                        let claim = self.claim_of(s, c, now);
+                        let known = claim.account.is_some_and(|a| has_first(s, a, now));
+                        let before = s.clone();
+                        let refused = matches!(self.cap.arrive(s, claim, now), Arrival::Refused);
+                        if refused && known {
+                            let mut without = before;
+                            without.waiting.retain(|w| !w.stranger());
+                            if !matches!(
+                                self.cap.arrive(&mut without, claim, now),
+                                Arrival::Refused
+                            ) {
+                                self.fault("a known browser refused for a stranger", path);
+                            }
+                        }
+                    }
+                    Step::Free(i) => {
+                        let (c, k) = s.holding[i];
+                        self.cap.release_at(s, c, k, now);
+                    }
+                    Step::GiveUp(i) => {
+                        let mut ids: Vec<u64> = s.waiting.iter().map(|w| w.id).collect();
+                        ids.sort_unstable();
+                        let _ = self.cap.leave(s, ids[i]);
+                    }
+                }
+                // The waiters handed a place or pushed out see it.
+                let done: Vec<u64> = s.handed.iter().chain(&s.pushed_out).copied().collect();
+                for id in done {
+                    let _ = self.cap.leave(s, id);
+                }
+                for &(first, client, fits) in &s.takes[takes..] {
+                    if !client {
+                        continue;
+                    }
+                    if first && fits {
+                        *run += 1;
+                    } else {
+                        *run = 0;
+                    }
+                    if *run > 2 {
+                        self.fault(
+                            "three places in a row before a stranger who could take them",
+                            path,
+                        );
+                    }
+                }
+                self.check(s, path);
+            }
+
+            fn check(&mut self, s: &State, path: &[Step]) {
+                let cap = self.cap;
+                let c = &cap.cap;
+                if s.waiting.iter().any(|w| cap.room(s, w.claim, w.known)) {
+                    self.fault("a place free while somebody who could take it waits", path);
+                }
+                let mut shares = s.holding.len() <= usize::from(c.places)
+                    && s.holding.iter().filter(|(h, _)| h.sign_up()).count() <= c.sign_up_places();
+                for (h, k) in &s.holding {
+                    if h.addressed() {
+                        let same = s
+                            .holding
+                            .iter()
+                            .filter(|(o, ok)| o.addressed() && o.near == h.near && ok == k)
+                            .count();
+                        shares &= same <= 1;
+                    }
+                    if h.account.is_some() {
+                        shares &= s
+                            .holding
+                            .iter()
+                            .filter(|(o, _)| o.account == h.account)
+                            .count()
+                            == 1;
+                    }
+                }
+                for w in &s.waiting {
+                    if w.claim.addressed() {
+                        let same = s
+                            .waiting
+                            .iter()
+                            .filter(|o| o.known == w.known && o.claim.near == w.claim.near)
+                            .count();
+                        shares &= same <= c.line_share();
+                    }
+                }
+                let lane = s.waiting.iter().filter(|w| w.known_lane).count();
+                shares &= lane <= usize::from(c.line)
+                    && s.waiting.len() - lane <= usize::from(c.line)
+                    && s.waiting.iter().filter(|w| w.claim.sign_up()).count() <= c.sign_up_line();
+                if !shares {
+                    self.fault("a share broken", path);
+                }
+            }
+
+            /// The state as the rules see it: kinds, order and times by rank.
+            fn key(s: &State, run: u8) -> Vec<u64> {
+                let tag = |c: &Claim| {
+                    let near = c.near.map_or(0, |n| u64::from(n[1]));
+                    near * 4 + u64::from(c.account.is_some()) * 2 + u64::from(c.sign_up())
+                };
+                let mut times: Vec<Instant> = s.tried.values().copied().collect();
+                for w in &s.waiting {
+                    times.push(w.came);
+                    times.extend(w.before);
+                    if let Some(e) = w.claim.account.and_then(|a| s.used_up.get(&a)) {
+                        times.push(*e);
+                    }
+                }
+                times.sort_unstable();
+                times.dedup();
+                let r = |t: &Instant| times.binary_search(t).map_or(0, |i| i as u64 + 1);
+                let mut key = vec![u64::from(run), u64::from(s.known_in_a_row.min(2))];
+                let mut holding: Vec<u64> = s
+                    .holding
+                    .iter()
+                    .map(|(c, k)| tag(c) * 2 + u64::from(*k))
+                    .collect();
+                holding.sort_unstable();
+                key.push(99);
+                key.extend(holding);
+                let mut waiting: Vec<&Waiter> = s.waiting.iter().collect();
+                waiting.sort_unstable_by_key(|w| w.id);
+                for w in waiting {
+                    let used = w.claim.account.and_then(|a| s.used_up.get(&a));
+                    let tired = used.is_some_and(|e| e.duration_since(w.came) > FIRST_BACK * 3 / 2);
+                    key.extend([
+                        98,
+                        tag(&w.claim),
+                        u64::from(w.known),
+                        u64::from(w.known_lane),
+                        u64::from(w.vouched),
+                        u64::from(tired),
+                        r(&w.came),
+                        w.before.as_ref().map_or(0, r),
+                        used.map_or(0, r),
+                    ]);
+                }
+                let mut tried: Vec<(u8, u64)> = s.tried.iter().map(|(n, t)| (n[1], r(t))).collect();
+                tried.sort_unstable();
+                key.push(97);
+                for (n, t) in tried {
+                    key.extend([u64::from(n), t]);
+                }
+                key
+            }
+
+            fn explore(&mut self, s: &State, run: u8, left: usize, path: &mut Vec<Step>) {
+                if left == 0 {
+                    return;
+                }
+                let mut steps: Vec<Step> = [
+                    Come::Known(1),
+                    Come::Known(2),
+                    Come::Tired(1),
+                    Come::Tired(2),
+                    Come::Stranger(1),
+                    Come::Stranger(2),
+                    Come::SignUp,
+                ]
+                .into_iter()
+                .map(Step::Come)
+                .collect();
+                steps.extend((0..s.holding.len()).map(Step::Free));
+                steps.extend((0..s.waiting.len()).map(Step::GiveUp));
+                for step in steps {
+                    let mut next = s.clone();
+                    let mut r = run;
+                    path.push(step);
+                    self.apply(&mut next, &mut r, step, path);
+                    let key = Self::key(&next, r);
+                    if self.seen.get(&key).is_none_or(|&d| d < left - 1) {
+                        self.seen.insert(key, left - 1);
+                        self.explore(&next, r, left - 1, path);
+                    }
+                    path.pop();
+                }
+            }
+        }
+
+        #[test]
+        fn every_order_of_coming_freeing_and_giving_up_keeps_the_rules() {
+            for (places, depth) in [(2u16, 8usize), (3, 7)] {
+                let cap = Cap::new(HashCap::new(places).line(4));
+                let mut world = World {
+                    cap: &cap,
+                    base: Instant::now(),
+                    seen: HashMap::new(),
+                    faults: HashMap::new(),
+                    accounts: 0,
+                };
+                world.explore(&State::default(), 0, depth, &mut Vec::new());
+                println!(
+                    "  {places} places, {depth} steps: {} states",
+                    world.seen.len()
+                );
+                let mut faults: Vec<&String> = world.faults.values().collect();
+                faults.sort();
+                assert!(
+                    faults.is_empty(),
+                    "{places} places:\n{}",
+                    faults
+                        .iter()
+                        .map(|f| f.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+            }
+        }
     }
 }
