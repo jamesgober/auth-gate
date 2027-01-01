@@ -101,7 +101,7 @@ TEST = ["cargo", "test", "--release", "--lib", "every_order_of_tries_keeps_the_r
 
 
 def main() -> int:
-    original = CAP.read_text(encoding="utf-8")
+    original = CAP.read_bytes().decode("utf-8")
     missed = []
     try:
         for what, good, bad, meant in PLANTS:
@@ -113,7 +113,7 @@ def main() -> int:
                     print(f"cannot plant '{what}': {g[:60]!r} is not there once")
                     return 2
                 planted = planted.replace(g, b)
-            CAP.write_text(planted, encoding="utf-8")
+            CAP.write_bytes(planted.encode("utf-8"))
             built = subprocess.run(TEST + ["--no-run"], check=False)
             if built.returncode != 0:
                 print(f"'{what}' does not build")
@@ -129,7 +129,7 @@ def main() -> int:
             if not caught:
                 missed.append(what)
     finally:
-        CAP.write_text(original, encoding="utf-8")
+        CAP.write_bytes(original.encode("utf-8"))
     if missed:
         print(f"the model missed {len(missed)}: {missed}")
         return 1

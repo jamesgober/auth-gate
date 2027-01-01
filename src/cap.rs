@@ -1826,6 +1826,8 @@ mod tests {
             /// pushed out, and the others had their turn.
             pub(super) ends: [u32; 5],
             pub(super) states: usize,
+            /// Stopped at `MOST_STATES`: not finished, whatever it found.
+            pub(super) stopped: bool,
             pub(super) faults: Vec<String>,
         }
 
@@ -1847,13 +1849,33 @@ mod tests {
         struct World<'a> {
             cap: &'a Cap,
             set: &'a Setting,
-            seen: HashMap<Vec<u64>, usize>,
+            /// Each state reached, as a 16-byte fingerprint, with the steps
+            /// that were still left from it.
+            seen: HashMap<u128, usize>,
+            /// The sweep reached `MOST_STATES` and stopped looking deeper.
+            stopped: bool,
             faults: HashMap<String, String>,
             most: [u32; 3],
             later: [u32; 3],
             ends: [u32; 5],
             accounts: u128,
             roams: u32,
+        }
+
+        /// The most states one sweep keeps: 16-byte fingerprints with a
+        /// step count, about 33 bytes a slot, so the table stays under
+        /// 4.5 GB (under 7 GB while it grows once), never near 8 GB.
+        const MOST_STATES: usize = 100_000_000;
+
+        /// A state's 16-byte fingerprint: two SipHash sums of its key.
+        fn fingerprint(key: &[u64]) -> u128 {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut a = DefaultHasher::new();
+            key.hash(&mut a);
+            let mut b = DefaultHasher::new();
+            0x9E37_79B9_7F4A_7C15_u64.hash(&mut b);
+            key.hash(&mut b);
+            (u128::from(a.finish()) << 64) | u128::from(b.finish())
         }
 
         /// The network a client's asks count for, as the rules say it:
@@ -2306,10 +2328,14 @@ mod tests {
                     let mut next = n.clone();
                     path.push(step);
                     self.step(&mut next, step, path, "every order");
-                    let key = self.key(&next);
+                    let key = fingerprint(&self.key(&next));
                     if self.seen.get(&key).is_none_or(|&d| d < left - 1) {
-                        self.seen.insert(key, left - 1);
-                        self.explore(&next, left - 1, path);
+                        if self.seen.len() >= MOST_STATES {
+                            self.stopped = true;
+                        } else {
+                            self.seen.insert(key, left - 1);
+                            self.explore(&next, left - 1, path);
+                        }
                     }
                     path.pop();
                 }
@@ -2349,6 +2375,7 @@ mod tests {
                 cap: &cap,
                 set,
                 seen: HashMap::new(),
+                stopped: false,
                 faults: HashMap::new(),
                 most: [0; 3],
                 later: [0; 3],
@@ -2388,6 +2415,7 @@ mod tests {
                 later: world.later,
                 ends: world.ends,
                 states: world.seen.len(),
+                stopped: world.stopped,
                 faults,
             }
         }
@@ -2547,37 +2575,67 @@ mod tests {
         );
     }
 
-    /// The wider sweep: three addresses, a /48, tries without an address,
-    /// kept places, lines of 2 to 8, deeper. Minutes in release.
-    #[test]
-    #[ignore = "the rules model, wide: run alone with --ignored, in release"]
-    fn every_order_of_tries_keeps_the_rules_wide() {
+    /// The wider sweep for one number of places: three addresses, a /48,
+    /// tries without an address, kept places, lines of 2 to 8, deeper. Each
+    /// setting keeps at most `MOST_STATES` states; one that reaches it is
+    /// not finished, and the test fails with what it saw so far.
+    fn wide(places: u16) {
         let mut report = Vec::new();
-        for places in [2, 3, 4] {
-            for kept in [0, 1] {
-                for line in [2, 4, 8] {
-                    let seen = rules::run(&setting(places, kept, line, true));
-                    println!(
-                        "  {places} places, kept {kept}, line {line}: {} states; most passed \
-                         over {:?}; most to later ones {:?}; ends {:?}; {} faults",
+        for kept in [0, 1] {
+            for line in [2, 4, 8] {
+                let seen = rules::run(&setting(places, kept, line, true));
+                println!(
+                    "  {places} places, kept {kept}, line {line}: {} states; most passed over \
+                     {:?}; most to later ones {:?}; ends {:?}; {} faults",
+                    seen.states,
+                    seen.most,
+                    seen.later,
+                    seen.ends,
+                    seen.faults.len()
+                );
+                if seen.stopped {
+                    report.push(format!(
+                        "{places}/{kept}/{line}: stopped at {} states, {}, not finished",
                         seen.states,
-                        seen.most,
-                        seen.later,
-                        seen.ends,
-                        seen.faults.len()
-                    );
-                    if kept == 0 {
-                        for f in seen.faults {
-                            report.push(format!("{places}/{kept}/{line}: {f}"));
+                        if seen.faults.is_empty() {
+                            "nothing found so far"
+                        } else {
+                            "faults found"
                         }
-                    } else {
-                        for f in seen.faults {
-                            println!("    with a kept place (not promised): {f}");
-                        }
+                    ));
+                }
+                if kept == 0 {
+                    for f in seen.faults {
+                        report.push(format!("{places}/{kept}/{line}: {f}"));
+                    }
+                } else {
+                    for f in seen.faults {
+                        println!("    with a kept place (not promised): {f}");
                     }
                 }
             }
         }
         assert!(report.is_empty(), "{}", report.join("\n"));
+    }
+
+    /// The wide sweep with 2 places. Run alone, in release, with --ignored.
+    #[test]
+    #[ignore = "the rules model, wide: run alone with --ignored, in release"]
+    fn every_order_of_tries_keeps_the_rules_wide_2() {
+        wide(2);
+    }
+
+    /// The wide sweep with 3 places.
+    #[test]
+    #[ignore = "the rules model, wide: run alone with --ignored, in release"]
+    fn every_order_of_tries_keeps_the_rules_wide_3() {
+        wide(3);
+    }
+
+    /// The wide sweep with 4 places.
+    #[test]
+    #[ignore = "the rules model, wide: run alone with --ignored, in release"]
+    fn every_order_of_tries_keeps_the_rules_wide_4() {
+        wide(4);
     }
 }
