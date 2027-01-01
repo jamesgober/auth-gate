@@ -1,7 +1,31 @@
 //! A cap on password hashes at once: each costs about 19 MiB and a core for
 //! tens of milliseconds, so a flood of made-up names would otherwise slow
-//! the whole program. Fair by address, known browsers first within bounds,
-//! and a short, bounded line.
+//! the whole program.
+//!
+//! The rules, all of them:
+//!
+//! 1. Two lanes. Known browsers (a signed cookie whose account has a first
+//!    place left) wait in one, everybody else in the other. A known browser
+//!    that finds no room in the known lane waits in the other lane as one
+//!    more stranger of its address. New accounts hold at most half the places
+//!    that aren't kept and wait in at most half the other lane, and always
+//!    find that half.
+//! 2. A freed place goes to the first in line who can take it: new accounts
+//!    below their share, then known browsers, then the others. After two
+//!    known places in a row while others signing in waited, the next goes to
+//!    the first of them who can take it.
+//! 3. In each lane an address (an IPv4 address, an IPv6 /64) holds at most
+//!    one place and waits with at most a quarter of the line (at least 2);
+//!    an IPv6 /48 holds at most a quarter of the places (at least one), with
+//!    the same share of the line. First among known browsers is the account
+//!    that used the fewest first places lately; among the others, the address
+//!    that asked longest ago; then whoever came first. Where the known lane
+//!    or a share of it is full, a known browser whose account used fewer
+//!    first places pushes out the one that used the most. Where the other
+//!    lane is full, a newcomer whose address asked longer ago pushes out the
+//!    one whose address asked last, and a new account below its half pushes
+//!    out the last. The one pushed out gets `Busy`. A full share of the other
+//!    lane takes nobody more from that address.
 
 use core::fmt;
 use core::time::Duration;
@@ -19,37 +43,62 @@ use crate::sync::{Condvar, Mutex, MutexGuard};
 /// Each place is one hash at a time: about 19 MiB and one core at the
 /// default cost, so `places` x 19 MiB bounds the memory hashing takes.
 ///
-/// - **Addresses.** One place at a time per address (an IPv4 address, an
-///   IPv6 /64), and at most a quarter of the places (at least one) per IPv6
-///   /48, since one customer often has a whole /48. In line, at most a
-///   quarter of the line (at least 2) per address and per /48. An address
-///   that keeps asking goes behind those that don't.
-/// - **Known browsers** (told by the cookie's signature and age alone,
-///   before any lookup, whatever name comes with it) wait in a lane of
-///   their own and go first, one at a time per account. Going first is
-///   used up: each account has two first places and gets one back a
-///   minute, and every try as a known browser uses one, whatever comes of
-///   it. With none left the account waits like a stranger. When known
-///   browsers fill their share, the account that used the most first
-///   places lately makes room. While strangers wait, at least one place in
-///   every three goes to one of them. A cookie from before a password
+/// The rules, all of them:
+///
+/// 1. Two lanes. Known browsers (a signed cookie whose account has a first
+///    place left) wait in one, everybody else in the other. A known browser
+///    that finds no room in the known lane waits in the other lane as one
+///    more stranger of its address. New accounts hold at most half the places
+///    that aren't kept and wait in at most half the other lane, and always
+///    find that half.
+/// 2. A freed place goes to the first in line who can take it: new accounts
+///    below their share, then known browsers, then the others. After two
+///    known places in a row while others signing in waited, the next goes to
+///    the first of them who can take it.
+/// 3. In each lane an address (an IPv4 address, an IPv6 /64) holds at most
+///    one place and waits with at most a quarter of the line (at least 2);
+///    an IPv6 /48 holds at most a quarter of the places (at least one), with
+///    the same share of the line. First among known browsers is the account
+///    that used the fewest first places lately; among the others, the address
+///    that asked longest ago; then whoever came first. Where the known lane
+///    or a share of it is full, a known browser whose account used fewer
+///    first places pushes out the one that used the most. Where the other
+///    lane is full, a newcomer whose address asked longer ago pushes out the
+///    one whose address asked last, and a new account below its half pushes
+///    out the last. The one pushed out gets `Busy`. A full share of the other
+///    lane takes nobody more from that address.
+///
+/// - **First places.** Each account has two and gets one back a minute,
+///   and every try as a known browser uses one, whatever comes of it. So
+///   somebody who mistypes once still goes first, while many cookies in one
+///   person's hands soon wait like strangers. A cookie counts for its own
+///   account whatever name comes with it. A cookie from before a password
 ///   change, or of an account that was signed out everywhere or deleted,
 ///   counts until it ages ([`DEVICE_TTL`](crate::DEVICE_TTL)).
-/// - **Known browsers and strangers count apart** for the address rules,
-///   so strangers behind a known browser's address (a mobile network, an
-///   office) can't keep it out.
 /// - **A password change** by somebody who proved who they are counts like
 ///   a try from the account's known browser
 ///   ([`hash_slot_for`](crate::SignInLimits::hash_slot_for)).
-/// - **New accounts** hold at most half the places that aren't kept and
-///   wait in at most half the line, and always find that half, so sign-ups
-///   and sign-ins can't crowd each other out
-///   ([`hash_slot_sign_up`](crate::SignInLimits::hash_slot_sign_up)). With
-///   a single open place they share it.
+/// - **New accounts** go through
+///   [`hash_slot_sign_up`](crate::SignInLimits::hash_slot_sign_up). With a
+///   single open place they share it.
 /// - **No address** (`PeerTrust::Unknown`, or none given): the rules by
 ///   address don't apply, only the places, the lanes and the rules per
 ///   account. People signing in at once wait their turn. Say
 ///   `PeerTrust::Real` where you can.
+///
+/// What that gives, counted in places that go to others while a try is the
+/// first of its kind in line and could take them: a known browser sees at
+/// most 1, anybody else signing in at most 2, a new account below its share
+/// at most 1. Places to new accounts come on top of that for the others.
+///
+/// Behind one address, such as an office in the morning, known browsers
+/// have one place and two seats in the known lane at the default line of 8,
+/// and past that one place and two seats in the other lane. With 50 ms a
+/// hash and nobody else asking, 30 people signing in within one to three
+/// seconds all get in without a `Busy`. While a flood fills the other lane,
+/// only the known lane is theirs: of 30 people within two seconds about 2
+/// are told `Busy`, and their pages try again. A line of 16 gives each
+/// address four seats in each lane, and then hardly anybody is.
 ///
 /// A try that finds no place waits in line for at most `wait`; past it, or
 /// with no room in line, it gets
@@ -64,7 +113,8 @@ use crate::sync::{Condvar, Mutex, MutexGuard};
 ///   keeps asking with no address to trust.
 /// - Somebody on a new browser at a shared address (an office, a mobile
 ///   network) waits in the same share as every stranger there: while one
-///   of them keeps asking, that person is mostly told `Busy`.
+///   of them keeps asking, that person is mostly told `Busy`. So is a known
+///   browser past its address's share of the known lane.
 /// - Known browsers get in against strangers, but not against everybody:
 ///   somebody with hundreds of accounts of their own, signing in to each
 ///   with its password, can keep some known browsers waiting past the
@@ -159,7 +209,7 @@ impl HashCap {
     }
 
     /// How long a try waits for a place, counted from when it stands in
-    /// line.
+    /// line: the moment it takes to get there isn't counted.
     #[must_use]
     pub const fn wait(mut self, wait: Duration) -> Self {
         self.wait = wait;
@@ -168,7 +218,9 @@ impl HashCap {
 
     /// How many places only known browsers may take (at most all but one).
     /// Default none: with a line they go first anyway. Without one
-    /// ([`blocking`](Self::blocking)) a kept place is their way in.
+    /// ([`blocking`](Self::blocking)) a kept place is their way in. With a
+    /// kept place, known browsers that keep coming can hold all of them, and
+    /// the turns for strangers don't apply.
     #[must_use]
     pub fn kept(mut self, kept: u16) -> Self {
         self.kept = kept.min(self.places.saturating_sub(1));
@@ -256,13 +308,8 @@ impl Claim {
 struct Waiter {
     id: u64,
     claim: Claim,
-    /// Goes first as a known browser.
+    /// Waits in the known browsers' lane, and goes first as one.
     known: bool,
-    /// Waits in the known browsers' lane.
-    known_lane: bool,
-    /// A known browser waiting with the strangers of its address, because
-    /// the known browsers there fill their share: it goes before them.
-    vouched: bool,
     /// When it came.
     came: Instant,
     /// When its address asked before that, if lately.
@@ -275,24 +322,21 @@ struct Waiter {
 }
 
 impl Waiter {
-    /// A stranger with an address, not a known browser in any lane: the
-    /// one a strangers' turn is for.
-    fn stranger(&self) -> bool {
-        !self.known && !self.vouched && self.claim.client()
+    /// Somebody in the other lane signing in, with an address or without:
+    /// the one a strangers' turn is for.
+    const fn stranger(&self) -> bool {
+        !self.known && self.claim.client()
     }
 
-    /// Known browser, one waiting with its address's strangers, any other
-    /// client, or a new account.
+    /// Known browser, any other client, or a new account.
     #[cfg(test)]
     const fn kind(&self) -> u8 {
         if self.claim.sign_up() {
-            3
+            2
         } else if self.known {
             0
-        } else if self.vouched {
-            1
         } else {
-            2
+            1
         }
     }
 }
@@ -500,14 +544,9 @@ impl Cap {
     }
 
     /// Whose turn it is among those waiting who could take a place now:
-    /// new accounts below their share of the places; then known browsers,
-    /// unless they had their share in a row, the account that used the
-    /// fewest first places first; then the address that asked longest ago;
-    /// then the earliest.
-    ///
-    /// A known browser that waits with the strangers of its address
-    /// (`vouched`) still goes before strangers, so it counts as a known
-    /// browser for the turns in a row, and a strangers' turn is never its.
+    /// the first of them in [`order`](Self::order), except that after two
+    /// known places in a row the first of the others signing in goes, if one
+    /// of them can. On that turn new accounts wait too, for one place.
     fn turn(&self, s: &State, now: Instant) -> Option<u64> {
         let fits = |w: &&Waiter| self.room(s, w.claim, w.known);
         let strangers_turn = s.known_in_a_row >= KNOWN_IN_A_ROW
@@ -520,15 +559,11 @@ impl Cap {
             .map(|w| w.id)
     }
 
-    /// The order among those who fit, first first: new accounts, then
-    /// known browsers, then those waiting with the strangers of their
-    /// address; among known browsers the account that used the fewest first
-    /// places; then the address that asked longest ago; then the earliest.
-    fn order(
-        s: &State,
-        w: &Waiter,
-        now: Instant,
-    ) -> (bool, bool, bool, Duration, Option<Instant>, u64) {
+    /// The order in line, first first: new accounts (while below their
+    /// share of the places), then known browsers, then the others; among
+    /// known browsers the account that used the fewest first places lately;
+    /// then the address that asked longest ago; then whoever came first.
+    fn order(s: &State, w: &Waiter, now: Instant) -> (bool, bool, Duration, Option<Instant>, u64) {
         let used = if w.known {
             used_lately(s, w.claim.account, now)
         } else {
@@ -537,17 +572,14 @@ impl Cap {
         (
             w.claim.client(),
             !w.known,
-            !w.vouched,
             used,
             Self::waiter_rank(s, w, now),
             w.id,
         )
     }
 
-    /// Takes a place for `claim` (as a known browser when `known`);
-    /// `first` when it goes before strangers: a known browser, or one that
-    /// waits with the strangers of its address.
-    fn take_place(&self, s: &mut State, claim: Claim, known: bool, first: bool, now: Instant) {
+    /// Takes a place for `claim`, as a known browser when `known`.
+    fn take_place(&self, s: &mut State, claim: Claim, known: bool, now: Instant) {
         #[cfg(test)]
         {
             s.taken += 1;
@@ -555,31 +587,33 @@ impl Cap {
                 .waiting
                 .iter()
                 .any(|w| w.stranger() && self.room(s, w.claim, w.known));
-            s.takes.push((first, claim.client(), stranger_fits));
-            // Each waiter that could have taken this place and is the first
-            // of its kind in line is passed over once. A new account's place
-            // counts only against other new accounts.
+            s.takes.push((known, claim.client(), stranger_fits));
+            // A waiter that could have taken this place and is the first of
+            // its kind among those who could is passed over once more; one
+            // that could and isn't first starts again from none. A new
+            // account's place counts only against other new accounts.
             let fits: Vec<&Waiter> = s
                 .waiting
                 .iter()
                 .filter(|w| self.room(s, w.claim, w.known))
                 .collect();
-            let over: Vec<u64> = fits
+            let firsts: Vec<(u64, bool)> = fits
                 .iter()
                 .filter(|w| !claim.sign_up() || w.claim.sign_up())
-                .filter(|w| {
+                .map(|w| {
                     let mine = Self::order(s, w, now);
-                    !fits.iter().any(|o| {
+                    let first = !fits.iter().any(|o| {
                         o.id != w.id && o.kind() == w.kind() && Self::order(s, o, now) < mine
-                    })
+                    });
+                    (w.id, first)
                 })
-                .map(|w| w.id)
                 .collect();
-            for id in over {
-                *s.over.entry(id).or_insert(0) += 1;
+            for (id, first) in firsts {
+                let over = s.over.entry(id).or_insert(0);
+                *over = if first { *over + 1 } else { 0 };
             }
         }
-        if first {
+        if known {
             if s.waiting.iter().any(Waiter::stranger) {
                 s.known_in_a_row += 1;
             }
@@ -610,7 +644,7 @@ impl Cap {
             let w = s.waiting.swap_remove(i);
             #[cfg(test)]
             s.passed.push((w.known, s.taken - w.joined_at));
-            self.take_place(s, w.claim, w.known, w.known || w.vouched, now);
+            self.take_place(s, w.claim, w.known, now);
             s.handed.push(id);
             w.wake.notify_one();
         }
@@ -666,7 +700,6 @@ impl Cap {
             s.tried.insert(n, now);
         }
         let mut known = claim.account.is_some_and(|a| has_first(s, a, now));
-        let mut vouched = false;
         let used = used_lately(s, claim.account, now);
         // Every try as a known browser uses one of the account's first
         // places, whatever comes of it.
@@ -675,97 +708,94 @@ impl Cap {
         }
         // Straight in only when nobody waits who could take this place.
         if self.room(s, claim, known) && self.turn(s, now).is_none() {
-            self.take_place(s, claim, known, known, now);
+            self.take_place(s, claim, known, now);
             return Arrival::In(known);
         }
         if self.cap.wait.is_zero() {
             return self.refuse(s);
         }
-        // At most a share of the line per address and per /48, known
-        // browsers and strangers apart. Without an address there is no
-        // share to keep.
-        if claim.addressed() {
-            let share = self.cap.line_share();
-            let count = |s: &State, known: bool| {
-                let near = s
-                    .waiting
-                    .iter()
-                    .filter(|w| w.known == known && w.claim.near == claim.near)
-                    .count();
-                let wide = claim.wide.map_or(0, |wd| {
-                    s.waiting
-                        .iter()
-                        .filter(|w| w.known == known && w.claim.wide == Some(wd))
-                        .count()
-                });
-                (near, wide)
-            };
-            // The known browsers of its /64 or its /48 fill their share: the
-            // account there that used most makes room, as often as needed.
-            while known {
-                let (near, wide) = count(s, true);
-                if near < share && wide < share {
-                    break;
-                }
-                let of_near = near >= share;
-                let same = |w: &Waiter| {
-                    if of_near {
-                        w.claim.near == claim.near
-                    } else {
-                        w.claim.wide == claim.wide
-                    }
-                };
-                if !self.push_out_known(s, same, used, now) {
-                    // None of them used more: this try waits with the
-                    // strangers of its address instead, ahead of them.
-                    known = false;
-                    vouched = true;
-                    if self.room(s, claim, false) && self.turn(s, now).is_none() {
-                        self.take_place(s, claim, false, true, now);
-                        return Arrival::In(false);
-                    }
-                }
-            }
-            if !known {
-                loop {
-                    let (near, wide) = count(s, false);
-                    if near < share && wide < share {
-                        break;
-                    }
-                    if !vouched || !self.push_out_stranger(s, claim, near >= share) {
-                        return self.refuse(s);
-                    }
-                }
+        // Without room in the known lane a known browser waits in the other
+        // lane, as one more stranger of its address.
+        if known && !self.known_lane_room(s, claim, used, now) {
+            known = false;
+            if self.room(s, claim, false) && self.turn(s, now).is_none() {
+                self.take_place(s, claim, false, now);
+                return Arrival::In(false);
             }
         }
-        // Two lanes of `line` each: known browsers, and everybody else. In
-        // a full known lane the account that used most makes room.
-        let line = usize::from(self.cap.line);
-        let mut in_known = s.waiting.iter().filter(|w| w.known_lane).count();
-        if known && in_known >= line && self.push_out_known(s, |w| w.known_lane, used, now) {
-            in_known -= 1;
-        }
-        let known_lane = known && in_known < line;
-        if !known_lane {
-            let others = s.waiting.len() - in_known;
+        if !known {
+            // The address's share of the other lane: a newcomer from there
+            // is its last, so it makes no room.
+            if claim.addressed() {
+                let (near, wide) = self.in_line_at(s, claim, false);
+                if near >= self.cap.line_share() || wide >= self.cap.line_share() {
+                    return self.refuse(s);
+                }
+            }
+            let line = usize::from(self.cap.line);
+            let others = s.waiting.iter().filter(|w| !w.known).count();
             if claim.sign_up() {
-                // New accounts wait in at most half the line, and always
-                // find that half.
+                // New accounts wait in at most half of it, and always find
+                // that half.
                 let ups = s.waiting.iter().filter(|w| w.claim.sign_up()).count();
                 if ups >= self.cap.sign_up_line()
-                    || (others >= line && !self.push_out_for_sign_up(s))
+                    || (others >= line && !self.push_last(s, true, None, now))
                 {
                     return self.refuse(s);
                 }
-            } else if others >= line && !self.push_out(s, mine, now) {
+            } else if others >= line && !self.push_last(s, false, mine, now) {
                 return self.refuse(s);
             }
         }
-        let (id, wake) = Self::join(s, claim, known, known_lane, vouched, now, mine);
+        let (id, wake) = Self::join(s, claim, known, now, mine);
         // It found no room, so it isn't handed a place here; the check says
         // so in builds with debug assertions.
         self.check(s);
         Arrival::Waits(id, wake, known)
+    }
+
+    /// How many wait in one lane (the known one when `known`) from
+    /// `claim`'s address and from its /48.
+    fn in_line_at(&self, s: &State, claim: Claim, known: bool) -> (usize, usize) {
+        let mine = s.waiting.iter().filter(|w| w.known == known);
+        let near = mine
+            .clone()
+            .filter(|w| w.claim.addressed() && w.claim.near == claim.near)
+            .count();
+        let wide = claim.wide.map_or(0, |wd| {
+            mine.filter(|w| w.claim.addressed() && w.claim.wide == Some(wd))
+                .count()
+        });
+        (near, wide)
+    }
+
+    /// Whether a known browser finds room in the known lane: in its
+    /// address's share, its /48's and the whole lane, where the account
+    /// that used the most first places lately makes room for one that used
+    /// fewer, as often as needed.
+    fn known_lane_room(&self, s: &mut State, claim: Claim, used: Duration, now: Instant) -> bool {
+        let share = self.cap.line_share();
+        while claim.addressed() {
+            // Each pass pushes one out, or ends.
+            let (near, wide) = self.in_line_at(s, claim, true);
+            if near < share && wide < share {
+                break;
+            }
+            let of_near = near >= share;
+            let same = |w: &Waiter| {
+                w.claim.addressed()
+                    && if of_near {
+                        w.claim.near == claim.near
+                    } else {
+                        w.claim.wide == claim.wide
+                    }
+            };
+            if !self.push_out_known(s, same, used, now) {
+                return false;
+            }
+        }
+        let lane = s.waiting.iter().filter(|w| w.known).count();
+        lane < usize::from(self.cap.line) || self.push_out_known(s, |_| true, used, now)
     }
 
     /// Puts a waiter in line: its id, and what wakes it alone.
@@ -773,8 +803,6 @@ impl Cap {
         s: &mut State,
         claim: Claim,
         known: bool,
-        known_lane: bool,
-        vouched: bool,
         now: Instant,
         before: Option<Instant>,
     ) -> (u64, Arc<Condvar>) {
@@ -785,8 +813,6 @@ impl Cap {
             id,
             claim,
             known,
-            known_lane,
-            vouched,
             came: now,
             before,
             wake: Arc::clone(&wake),
@@ -821,19 +847,21 @@ impl Cap {
         Arrival::Refused
     }
 
-    /// A full line: a newcomer whose address hasn't asked lately (or asked
-    /// longer ago) takes the place of the stranger whose address asked
-    /// most recently, which gets `Busy`. So addresses trying in a circle
-    /// can't keep a full line to themselves. New accounts keep their half.
-    fn push_out(&self, s: &mut State, mine: Option<Instant>, now: Instant) -> bool {
-        let newest = s
+    /// A full other lane makes room by pushing out its last in the order
+    /// among those signing in, which gets `Busy`: for a newcomer signing in
+    /// (`mine`, when its address last asked) only if that one ranks behind
+    /// it, its address having asked more recently; for a new account below
+    /// its half, always. So addresses trying in a circle can't keep the line
+    /// to themselves, and new accounts keep their half.
+    fn push_last(&self, s: &mut State, sign_up: bool, mine: Option<Instant>, now: Instant) -> bool {
+        let last = s
             .waiting
             .iter()
-            .filter(|w| !w.known_lane && !w.vouched && w.claim.client())
+            .filter(|w| w.stranger())
             .map(|w| (Self::waiter_rank(s, w, now), w.id))
             .max();
-        match newest {
-            Some((Some(at), out)) if mine.is_none_or(|m| m < at) => {
+        match last {
+            Some((at, out)) if sign_up || at.is_some_and(|at| mine.is_none_or(|m| m < at)) => {
                 Self::push_id(s, out);
                 true
             }
@@ -871,48 +899,6 @@ impl Cap {
             }
             _ => false,
         }
-    }
-
-    /// A known browser joins the strangers of its address (`of_near`) or
-    /// its /48, whose share of the line is full: the stranger there that
-    /// came last gets `Busy`.
-    fn push_out_stranger(&self, s: &mut State, claim: Claim, of_near: bool) -> bool {
-        let last = s
-            .waiting
-            .iter()
-            .filter(|w| {
-                !w.known
-                    && !w.vouched
-                    && if of_near {
-                        w.claim.near == claim.near
-                    } else {
-                        w.claim.wide == claim.wide
-                    }
-            })
-            .map(|w| w.id)
-            .max();
-        self.push(s, last)
-    }
-
-    /// A new account finds the line full, with fewer than half of it new
-    /// accounts: the stranger that came last gets `Busy`.
-    fn push_out_for_sign_up(&self, s: &mut State) -> bool {
-        let last = s
-            .waiting
-            .iter()
-            .filter(|w| !w.known_lane && !w.known && !w.vouched && w.claim.client())
-            .map(|w| w.id)
-            .max();
-        self.push(s, last)
-    }
-
-    /// Takes `out` out of the line, if any: it gets `Busy`.
-    fn push(&self, s: &mut State, out: Option<u64>) -> bool {
-        let Some(out) = out else {
-            return false;
-        };
-        Self::push_id(s, out);
-        true
     }
 
     /// Takes waiter `out` out of the line and wakes it: it gets `Busy`.
@@ -1092,7 +1078,7 @@ impl Cap {
     /// Puts a stranger in line by hand, with no thread waiting yet.
     fn enqueue(&self, claim: Claim) -> (u64, Arc<Condvar>) {
         let mut s = lock(&self.state);
-        Self::join(&mut s, claim, false, false, false, Instant::now(), None)
+        Self::join(&mut s, claim, false, Instant::now(), None)
     }
 }
 
@@ -1302,85 +1288,100 @@ mod tests {
         assert!(most <= 1, "{most} places to others first");
     }
 
-    /// One address's known browsers of many accounts, some waiting as known
-    /// browsers and the rest with the strangers of their address: together
-    /// they go first at most two in a row while a stranger waits, so a
-    /// stranger from elsewhere gets the third place.
-    #[test]
-    fn known_browsers_of_one_address_in_both_lanes_leave_strangers_a_turn() {
-        let cap = Cap::new(HashCap::new(2));
-        let one = |n: u32| Claim {
-            account: Some(UserId::from_u128(u128::from(n))),
-            ..at(1)
-        };
-        // A known browser and a stranger of address 1 hold both places.
-        let known = cap.acquire(one(1)).unwrap();
-        let other = cap.acquire(at(1)).unwrap();
-        // The known lane of address 1 fills, then its known browsers wait
-        // with its strangers, ahead of them.
-        let (_, _w2) = {
-            let mut s = lock(&cap.state);
-            Cap::join(&mut s, one(2), true, true, false, Instant::now(), None)
-        };
-        let (_, _w3) = {
-            let mut s = lock(&cap.state);
-            Cap::join(&mut s, one(3), false, false, true, Instant::now(), None)
-        };
-        let (_, _w4) = {
-            let mut s = lock(&cap.state);
-            Cap::join(&mut s, one(4), true, true, false, Instant::now(), None)
-        };
-        let (_, _w5) = {
-            let mut s = lock(&cap.state);
-            Cap::join(&mut s, one(5), false, false, true, Instant::now(), None)
-        };
-        let (stranger, _ws) = cap.enqueue(at(9));
-        drop(known);
-        drop(other);
-        // Two places went to address 1 in a row; the next is the stranger's.
-        let (a, b) = {
-            let s = lock(&cap.state);
-            (s.holding[0], s.holding[1])
-        };
-        let released = [a, b];
-        for (c, k) in released {
-            cap.free(c, k);
-        }
-        let s = lock(&cap.state);
-        assert!(
-            s.handed.contains(&stranger),
-            "the stranger had no turn: {:?}",
-            s.holding
-        );
+    /// A try as it comes, under the lock.
+    fn come(cap: &Cap, claim: Claim) -> Arrival {
+        let mut s = lock(&cap.state);
+        cap.arrive(&mut s, claim, Instant::now())
     }
 
-    /// Two known places in a row, then a place that a stranger and a known
-    /// browser waiting with the strangers of its address both fit: the
-    /// strangers' turn is the stranger's.
+    fn account_at(n: u32, a: u8) -> Claim {
+        Claim {
+            account: Some(UserId::from_u128(u128::from(n))),
+            ..at(a)
+        }
+    }
+
+    /// Known browsers past their address's share of the known lane wait in
+    /// the other lane as strangers of that address, within its share there.
+    #[test]
+    fn a_known_browser_past_its_addresss_share_waits_as_a_stranger_there() {
+        let cap = Cap::new(HashCap::new(2));
+        assert!(matches!(come(&cap, account_at(1, 1)), Arrival::In(true)));
+        assert!(matches!(come(&cap, at(1)), Arrival::In(false)));
+        assert!(matches!(
+            come(&cap, account_at(2, 1)),
+            Arrival::Waits(_, _, true)
+        ));
+        assert!(matches!(
+            come(&cap, account_at(3, 1)),
+            Arrival::Waits(_, _, true)
+        ));
+        // The accounts waiting are as rested as the next one: it waits in
+        // the other lane.
+        assert!(matches!(
+            come(&cap, account_at(4, 1)),
+            Arrival::Waits(_, _, false)
+        ));
+        assert!(matches!(come(&cap, at(1)), Arrival::Waits(_, _, false)));
+        // The address's share there is full too, and a newcomer is its last.
+        assert!(matches!(come(&cap, account_at(5, 1)), Arrival::Refused));
+        assert!(matches!(come(&cap, at(2)), Arrival::Waits(_, _, false)));
+    }
+
+    /// A full other lane pushes out its last, whoever that is: a known
+    /// browser waiting there as well as a stranger.
+    #[test]
+    fn nobody_in_line_is_kept_from_being_pushed_out() {
+        let cap = Cap::new(HashCap::new(2).line(2));
+        let _one = come(&cap, at(5));
+        let _two = come(&cap, at(6));
+        assert!(matches!(
+            come(&cap, account_at(1, 1)),
+            Arrival::Waits(_, _, true)
+        ));
+        assert!(matches!(
+            come(&cap, account_at(2, 1)),
+            Arrival::Waits(_, _, true)
+        ));
+        let Arrival::Waits(past, _, false) = come(&cap, account_at(3, 1)) else {
+            panic!("waits in the other lane");
+        };
+        let Arrival::Waits(plain, _, false) = come(&cap, at(1)) else {
+            panic!("waits");
+        };
+        // New addresses: address 1 asked last, so its waiters go.
+        assert!(matches!(come(&cap, at(9)), Arrival::Waits(_, _, false)));
+        assert!(matches!(come(&cap, at(10)), Arrival::Waits(_, _, false)));
+        let s = lock(&cap.state);
+        assert!(s.pushed_out.contains(&plain), "{:?}", s.pushed_out);
+        assert!(s.pushed_out.contains(&past), "{:?}", s.pushed_out);
+    }
+
+    /// Two known places in a row, then a place that a known browser and a
+    /// stranger both fit: the strangers' turn is the stranger's.
     #[test]
     fn a_strangers_turn_goes_to_a_stranger() {
         let cap = Cap::new(HashCap::new(2));
-        let known = |n: u32, a: u8| Claim {
-            account: Some(UserId::from_u128(u128::from(n))),
-            ..at(a)
+        assert!(matches!(come(&cap, account_at(1, 1)), Arrival::In(true)));
+        assert!(matches!(come(&cap, account_at(2, 2)), Arrival::In(true)));
+        for (n, a) in [(3, 1), (4, 2), (5, 1)] {
+            assert!(matches!(
+                come(&cap, account_at(n, a)),
+                Arrival::Waits(_, _, true)
+            ));
+        }
+        let Arrival::Waits(stranger, _, false) = come(&cap, at(9)) else {
+            panic!("waits");
         };
-        let join = |c: Claim, known: bool, vouched: bool| {
-            let mut s = lock(&cap.state);
-            Cap::join(&mut s, c, known, known, vouched, Instant::now(), None)
-        };
-        let first = cap.acquire(known(1, 1)).unwrap();
-        let second = cap.acquire(known(2, 2)).unwrap();
-        let _a = join(known(3, 1), true, false);
-        let _b = join(known(4, 2), true, false);
-        let _c = join(known(5, 3), false, true);
-        let (stranger, _s) = cap.enqueue(at(9));
-        drop(first);
-        drop(second);
+        cap.free(account_at(1, 1), true);
+        cap.free(account_at(2, 2), true);
+        // Both went to known browsers; one of address 1 holds a place, the
+        // other still fits the next.
         let held = lock(&cap.state).holding.clone();
         let (c, k) = held
             .iter()
             .copied()
-            .find(|(c, _)| *c == known(3, 1))
+            .find(|(c, _)| c.near == at(1).near)
             .unwrap();
         cap.free(c, k);
         let s = lock(&cap.state);
@@ -1389,6 +1390,93 @@ mod tests {
             "the strangers' turn went elsewhere: {:?}",
             s.holding
         );
+    }
+
+    /// People behind one address (an office in the morning), each with a
+    /// known browser of their own account and nobody else asking, sign in
+    /// within `spread` milliseconds on the default line and 2 places, each
+    /// hash taking `hash` milliseconds: how many are told `Busy`. The times
+    /// come from a fixed sequence.
+    fn office(people: u32, spread: u64, hash: u64) -> u32 {
+        let cap = Cap::new(HashCap::new(2));
+        let base = Instant::now();
+        let ms = |t: u64| base + Duration::from_millis(t);
+        let mut seed: u64 = 1;
+        let mut comes: Vec<u64> = (0..people)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 33) % spread
+            })
+            .collect();
+        comes.sort_unstable();
+        let mut s = State::default();
+        let mut holds: Vec<(u64, Claim, bool)> = Vec::new();
+        let mut waits: Vec<(u64, u64, Claim)> = Vec::new();
+        let (mut busy, mut next) = (0, 0);
+        loop {
+            let free_at = holds.iter().map(|h| h.0).min();
+            let come_at = comes.get(next as usize).copied();
+            let give_up = waits.iter().map(|w| w.0).min();
+            let Some(t) = [free_at, come_at, give_up].into_iter().flatten().min() else {
+                break;
+            };
+            if free_at == Some(t) {
+                let i = holds.iter().position(|h| h.0 == t).unwrap();
+                let (_, c, k) = holds.swap_remove(i);
+                cap.release_at(&mut s, c, k, ms(t));
+            } else if come_at == Some(t) {
+                next += 1;
+                let claim = account_at(next, 1);
+                match cap.arrive(&mut s, claim, ms(t)) {
+                    Arrival::In(k) => holds.push((t + hash, claim, k)),
+                    Arrival::Refused => busy += 1,
+                    Arrival::Waits(id, _, _) => waits.push((t + 1_000, id, claim)),
+                }
+            } else {
+                let i = waits.iter().position(|w| w.0 == t).unwrap();
+                let (_, id, _) = waits.swap_remove(i);
+                let _ = cap.leave(&mut s, id);
+                busy += 1;
+            }
+            // Those handed a place take it; those pushed out are told Busy.
+            waits.retain(|&(_, id, claim)| {
+                if !s.handed.contains(&id) && !s.pushed_out.contains(&id) {
+                    return true;
+                }
+                if cap.leave(&mut s, id) {
+                    let k = s.holding.iter().any(|(c, k)| *c == claim && *k);
+                    holds.push((t + hash, claim, k));
+                } else {
+                    busy += 1;
+                }
+                false
+            });
+        }
+        busy
+    }
+
+    /// Thirty known browsers from one address within a few seconds, with
+    /// no flood: none is told `Busy`.
+    #[test]
+    fn thirty_people_behind_one_address_get_in() {
+        for (spread, hash) in [
+            (3_000, 50),
+            (2_000, 50),
+            (1_000, 50),
+            (3_000, 100),
+            (1_000, 100),
+        ] {
+            println!(
+                "  30 people within {spread} ms, {hash} ms a hash: {} told Busy",
+                office(30, spread, hash)
+            );
+        }
+        assert_eq!(office(30, 3_000, 50), 0);
+        assert_eq!(office(30, 2_000, 50), 0);
+        assert_eq!(office(30, 1_000, 50), 0);
+        assert_eq!(office(30, 3_000, 100), 0);
     }
 
     /// The rules alone, with no thread and no clock of their own: from an
@@ -1430,9 +1518,8 @@ mod tests {
 
         /// The most places a waiter of each kind may see go to others while
         /// it could take them and is first of its kind: known browsers,
-        /// those waiting with the strangers of their address, other clients,
-        /// new accounts.
-        pub(super) type Limits = [u32; 4];
+        /// other clients, new accounts.
+        pub(super) type Limits = [u32; 3];
 
         pub(super) struct Setting {
             pub(super) places: u16,
@@ -1457,7 +1544,7 @@ mod tests {
             set: &'a Setting,
             seen: HashMap<Vec<u64>, usize>,
             faults: HashMap<String, String>,
-            most: [u32; 4],
+            most: [u32; 3],
             accounts: u128,
         }
 
@@ -1574,19 +1661,15 @@ mod tests {
                 now: Instant,
             ) -> bool {
                 let c = &self.cap.cap;
-                let lane: Vec<&Waiter> = s.waiting.iter().filter(|w| !w.known_lane).collect();
+                let lane: Vec<&Waiter> = s.waiting.iter().filter(|w| !w.known).collect();
                 if claim.sign_up() {
                     return lane.iter().filter(|w| w.claim.sign_up()).count() < c.sign_up_line();
                 }
                 if !claim.addressed() || mine.is_some() {
                     return false;
                 }
-                let share = |w: &&&Waiter| {
-                    !w.known
-                        && (w.claim.near == claim.near
-                            || (claim.wide.is_some() && w.claim.wide == claim.wide))
-                };
-                if lane.iter().filter(share).count() >= c.line_share() {
+                let (near, wide) = self.cap.in_line_at(s, claim, false);
+                if near >= c.line_share() || wide >= c.line_share() {
                     return false;
                 }
                 // Somebody in the lane ranks behind it: it has a seat to take.
@@ -1651,19 +1734,14 @@ mod tests {
                         shares &= same <= c.line_share();
                     }
                 }
-                let lane = s.waiting.iter().filter(|w| w.known_lane).count();
+                let lane = s.waiting.iter().filter(|w| w.known).count();
                 shares &= lane <= usize::from(c.line)
                     && s.waiting.len() - lane <= usize::from(c.line)
                     && s.waiting.iter().filter(|w| w.claim.sign_up()).count() <= c.sign_up_line();
                 if !shares {
                     self.fault("a share broken", path);
                 }
-                const KINDS: [&str; 4] = [
-                    "a known browser",
-                    "a known browser waiting with strangers",
-                    "a stranger",
-                    "a new account",
-                ];
+                const KINDS: [&str; 3] = ["a known browser", "a stranger", "a new account"];
                 for w in &s.waiting {
                     let k = usize::from(w.kind());
                     let over = s.over.get(&w.id).copied().unwrap_or(0);
@@ -1732,8 +1810,6 @@ mod tests {
                         u64::MAX - 1,
                         tag(&w.claim),
                         u64::from(w.known),
-                        u64::from(w.known_lane),
-                        u64::from(w.vouched),
                         r(&w.came),
                         u64::from(recent(w.came)),
                         w.before.filter(|t| recent(*t)).as_ref().map_or(0, r),
@@ -1780,14 +1856,14 @@ mod tests {
 
         /// Runs one setting: the most each kind of waiter was passed over,
         /// and every fault found, each with the first steps that showed it.
-        pub(super) fn run(set: &Setting) -> ([u32; 4], Vec<String>, usize) {
+        pub(super) fn run(set: &Setting) -> ([u32; 3], Vec<String>, usize) {
             let cap = Cap::new(HashCap::new(set.places).kept(set.kept).line(set.line));
             let mut world = World {
                 cap: &cap,
                 set,
                 seen: HashMap::new(),
                 faults: HashMap::new(),
-                most: [0; 4],
+                most: [0; 3],
                 accounts: 0,
             };
             let start = Node {
@@ -1802,9 +1878,14 @@ mod tests {
         }
     }
 
-    /// The rules model on small settings, as every test run does.
+    /// The most places a waiter sees go to others while it could take them
+    /// and is first of its kind: a known browser 1, any other client 2, a
+    /// new account below its share 1 (places to new accounts not counted
+    /// for the others). The docs give these numbers.
+    const LIMITS: rules::Limits = [1, 2, 1];
+
+    /// The rules model on small settings, in every test run.
     #[test]
-    #[ignore = "the rules model: run with --ignored, in release"]
     fn every_order_of_tries_keeps_the_rules() {
         use rules::Who::*;
         let who = vec![Known(1), Known(2), Tired(1), Plain(1), Plain(2), SignUp];
@@ -1816,13 +1897,13 @@ mod tests {
                 line,
                 who: who.clone(),
                 later: vec![2, 60],
-                steps: 8,
-                limits: [2, 4, 2, 1],
+                steps: 6,
+                limits: LIMITS,
             };
             let (most, faults, states) = rules::run(&set);
             println!(
                 "  {places} places, kept {kept}, line {line}: {states} states; most passed over \
-                 (known, known with strangers, stranger, new account) {most:?}"
+                 (known, stranger, new account) {most:?}"
             );
             for f in faults {
                 report.push(format!("{places}/{kept}/{line}: {f}"));
@@ -1832,7 +1913,7 @@ mod tests {
     }
 
     /// The wider sweep: three addresses, a /48, tries without an address,
-    /// kept places, lines of 2 to 8. Minutes in release.
+    /// kept places, lines of 2 to 8, deeper. Minutes in release.
     #[test]
     #[ignore = "the rules model, wide: run alone with --ignored, in release"]
     fn every_order_of_tries_keeps_the_rules_wide() {
@@ -1865,7 +1946,7 @@ mod tests {
                         who: who.clone(),
                         later: vec![2, 60],
                         steps: 7,
-                        limits: [2, 4, 2, 1],
+                        limits: LIMITS,
                     };
                     let (most, faults, states) = rules::run(&set);
                     println!(

@@ -1148,11 +1148,15 @@ fn fifty_accounts_at_the_known_browsers_address_paced() {
 }
 
 /// Both at once behind the known browser's address: 50 accounts paced and
-/// strangers without cookies.
+/// strangers without cookies. The 50 accounts keep three known tries going
+/// there, which is the address's whole share of the known lane at the
+/// default line; past it a known browser waits with the strangers there.
+/// A line of 16 gives each address four seats in each lane, as the docs
+/// say for an address with many people.
 #[test]
 fn fifty_accounts_and_strangers_at_the_known_browsers_address() {
     let _alone = alone();
-    let l = limits(HashCap::new(4));
+    let l = limits(HashCap::new(4).line(16));
     let theirs = cookies(&l, 1, 50);
     let turn = AtomicU32::new(0);
     let next = |t: u32, _n: u32| {
@@ -1291,7 +1295,7 @@ fn a_known_try_refused_at_its_48_still_uses_a_first_place() {
     let kept = l.hash_slot(&at(2).device(Some(c[0].as_bytes()))).unwrap();
     let got = thread::scope(|s| {
         // Four rested accounts in one /48: two fill its known browsers'
-        // share, two more wait ahead of its strangers and fill theirs.
+        // share, two more wait with its strangers and fill theirs.
         for i in 1..5 {
             let (l, in_48) = (&l, &in_48);
             s.spawn(move || drop(l.hash_slot(&in_48(i))));
