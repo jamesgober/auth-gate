@@ -310,7 +310,7 @@ impl Refused {
     }
 
     /// For [`Busy`](FailureReason::Busy): a short, slightly random pause
-    /// (1 to 3 seconds) after which a page may try again by itself.
+    /// (2 to 3 seconds) after which a page may try again by itself.
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
         (self.reason == FailureReason::Busy).then(crate::cap::retry_pause)

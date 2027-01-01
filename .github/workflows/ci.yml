@@ -78,6 +78,22 @@ jobs:
       - name: Model check
         run: cargo test --release --test loom
 
+  rules:
+    name: Hash cap rules (model and planted faults, release)
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: The rules model
+        run: cargo test --release --lib every_order_of_tries_keeps_the_rules -- --nocapture
+        timeout-minutes: 20
+      - name: Each planted fault is caught
+        run: python3 .github/planted-faults.py
+        timeout-minutes: 60
+
   limits:
     name: Sign-in limits (a simulated day, release)
     runs-on: ubuntu-latest

@@ -900,7 +900,7 @@ fn busy_says_when_to_try_again() {
     assert!(
         pauses
             .iter()
-            .all(|p| *p >= Duration::from_secs(1) && *p <= Duration::from_secs(3))
+            .all(|p| *p >= Duration::from_secs(2) && *p <= Duration::from_secs(3))
     );
     assert!(pauses.iter().any(|p| *p != pauses[0]), "not random");
     let other = l.hash_slot(&at(3));
