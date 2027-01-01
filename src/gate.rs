@@ -408,7 +408,7 @@ pub struct AuthGateBuilder {
 impl AuthGateBuilder {
     /// How many password hashes run at once, and how long a sign-in waits
     /// for one (see [`HashCap`]). The default waits in the caller's thread,
-    /// up to a second: right when sign-ins run on a thread pool (with
+    /// up to a second, or four for a known browser: right when sign-ins run on a thread pool (with
     /// web-net 0.17 or later, routes marked `.work(WorkClass::Io)`). A
     /// sign-in handler that runs on an event loop takes
     /// [`HashCap::blocking`]: no waiting, `Busy` at once.

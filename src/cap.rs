@@ -101,7 +101,13 @@ use crate::sync::{Condvar, Mutex, MutexGuard};
 /// - Known browsers get in against strangers, but not against everybody:
 ///   somebody with hundreds of accounts of their own, signing in to each
 ///   with its password, can keep some known browsers waiting past the
-///   wait for as long as their accounts last.
+///   wait for as long as their accounts last; fewer when checks are slow,
+///   about sixty at 1.5 seconds a check on two places. Limits at sign-up
+///   are what stops that.
+/// - A check slower than about [`known_wait`](Self::known_wait) refuses
+///   known browsers too, and while checks are slow most tries from new
+///   browsers are refused: the turns count places, not seconds. See
+///   [`known_wait`](Self::known_wait) for how to set it.
 /// - New accounts share their half without rules by address, so a few
 ///   requests from one address can keep other sign-ups `Busy`. A program
 ///   with open sign-up limits sign-ups per address in front of it.
@@ -120,6 +126,7 @@ pub struct HashCap {
     kept: u16,
     line: u16,
     wait: Duration,
+    known_wait: Duration,
 }
 
 /// What a try that found no place shows: it depends on how busy the
@@ -141,7 +148,8 @@ const REMEMBERED: usize = 4096;
 
 impl Default for HashCap {
     /// A quarter of the cores at once, from 2 to 8; 8 strangers and 8 known
-    /// browsers waiting, each for up to a second. So it holds at most 24
+    /// browsers waiting, strangers for up to a second and known browsers
+    /// for up to four. So it holds at most 24
     /// threads on any machine (see [`threads`](HashCap::threads)), and ten
     /// people signing in at the same moment on 2 cores all get through.
     fn default() -> Self {
@@ -151,8 +159,8 @@ impl Default for HashCap {
 }
 
 impl HashCap {
-    /// `places` hashes at once (at least 2), 8 waiting in each lane, each
-    /// for up to a second.
+    /// `places` hashes at once (at least 2), 8 waiting in each lane:
+    /// strangers for up to a second, known browsers for up to four.
     #[must_use]
     pub fn new(places: u16) -> Self {
         Self {
@@ -160,6 +168,7 @@ impl HashCap {
             kept: 0,
             line: 8,
             wait: Duration::from_secs(1),
+            known_wait: Duration::from_secs(4),
         }
     }
 
@@ -180,6 +189,7 @@ impl HashCap {
             kept: 0,
             line: 0,
             wait: Duration::ZERO,
+            known_wait: Duration::ZERO,
         }
     }
 
@@ -192,16 +202,36 @@ impl HashCap {
     }
 
     /// How long a try waits for a place, counted from when it stands in
-    /// line: the moment it takes to get there isn't counted.
-    ///
-    /// A known browser may be passed over once, so it can need about two
-    /// password checks, and a check is slowest when the server is busiest.
-    /// Set it to three checks or more, timed on your server while it is
-    /// busy: at 300 ms a check the default of one second is too short.
+    /// line: the moment it takes to get there isn't counted. Known browsers
+    /// in their own lane wait [`known_wait`](Self::known_wait) instead.
     #[must_use]
     pub const fn wait(mut self, wait: Duration) -> Self {
         self.wait = wait;
         self
+    }
+
+    /// How long a known browser waits in the known lane: 4 seconds by
+    /// default, never less than [`wait`](Self::wait), and nobody waits when
+    /// `wait` is zero. A known browser may be passed over once, so it can
+    /// need about two password checks, and a check is slowest when the
+    /// server is busiest. Set it to three checks or more, timed on your
+    /// server while it is busy. It costs nothing while checks are fast: a
+    /// waiter leaves as soon as it gets a place.
+    #[must_use]
+    pub const fn known_wait(mut self, wait: Duration) -> Self {
+        self.known_wait = wait;
+        self
+    }
+
+    /// How long a waiter in the known lane waits.
+    const fn known_deadline(&self) -> Duration {
+        if self.wait.is_zero() {
+            Duration::ZERO
+        } else if self.known_wait.as_nanos() > self.wait.as_nanos() {
+            self.known_wait
+        } else {
+            self.wait
+        }
     }
 
     /// How many places only known browsers may take (at most all but one).
@@ -722,7 +752,13 @@ impl Cap {
                 wake,
                 done: false,
             }
-            .wait(now + self.cap.wait),
+            .wait(
+                now + if known {
+                    self.cap.known_deadline()
+                } else {
+                    self.cap.wait
+                },
+            ),
         }
     }
 
@@ -2076,13 +2112,21 @@ mod tests {
                         n.s.overtaken.remove(&ids[i]);
                     }
                     Step::Later(ms) => {
-                        // Nobody waits longer than `wait`: every wait that
-                        // runs out by then ends first.
+                        // Nobody waits longer than `wait`, or `known_wait`
+                        // in the known lane: every wait that runs out by
+                        // then ends first.
                         let by = n.now + Duration::from_millis(ms);
                         let ids: Vec<u64> =
                             n.s.waiting
                                 .iter()
-                                .filter(|w| by.duration_since(w.came) >= self.cap.cap.wait)
+                                .filter(|w| {
+                                    let most = if w.known {
+                                        self.cap.cap.known_deadline()
+                                    } else {
+                                        self.cap.cap.wait
+                                    };
+                                    by.duration_since(w.came) >= most
+                                })
                                 .map(|w| w.id)
                                 .collect();
                         for id in ids {
