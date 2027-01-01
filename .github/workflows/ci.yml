@@ -38,6 +38,19 @@ jobs:
       - name: Test
         run: cargo test --all-features
         timeout-minutes: 30
+      - name: Sixteen known browsers, 20 times
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          failed=0
+          for i in $(seq 1 20); do
+            echo "run $i"
+            cargo test --all-features --test hash_cap -- --exact --nocapture \
+              strangers_get_a_place_while_known_browsers_keep_coming || failed=$((failed + 1))
+          done
+          echo "$failed of 20 failed"
+          test "$failed" -eq 0
+        timeout-minutes: 30
       - name: Doc
         run: cargo doc --no-deps --all-features
         env:
