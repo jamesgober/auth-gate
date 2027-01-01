@@ -596,9 +596,14 @@ impl Cap {
             .filter(|w| !claim.sign_up() || w.claim.sign_up())
             .map(|w| {
                 let mine = Self::order(s, w, now);
-                let first = !fits
-                    .iter()
-                    .any(|o| o.id != w.id && o.kind() == w.kind() && Self::order(s, o, now) < mine);
+                // The one taking the place has left the line already: a
+                // waiter behind it in the order wasn't passed over.
+                let behind_taker =
+                    taker.is_some_and(|t| t.kind() == w.kind() && Self::order(s, t, now) < mine);
+                let first = !behind_taker
+                    && !fits.iter().any(|o| {
+                        o.id != w.id && o.kind() == w.kind() && Self::order(s, o, now) < mine
+                    });
                 (w.id, first)
             })
             .collect();
@@ -1781,7 +1786,18 @@ mod tests {
                         n.s.over.remove(&ids[i]);
                         n.s.overtaken.remove(&ids[i]);
                     }
-                    Step::Later(secs) => n.now += Duration::from_secs(secs),
+                    Step::Later(secs) => {
+                        // Nobody waits longer than `wait`, a second: by the
+                        // time the clock has moved 2 seconds or more every
+                        // wait has run out, so the line is empty first.
+                        let ids: Vec<u64> = n.s.waiting.iter().map(|w| w.id).collect();
+                        for id in ids {
+                            let _ = self.cap.leave(&mut n.s, id);
+                            n.s.over.remove(&id);
+                            n.s.overtaken.remove(&id);
+                        }
+                        n.now += Duration::from_secs(secs);
+                    }
                 }
                 let now = n.now;
                 for times in n.asked.values_mut() {
@@ -2069,6 +2085,10 @@ mod tests {
         /// Runs one setting.
         pub(super) fn run(set: &Setting) -> Seen {
             let cap = Cap::new(HashCap::new(set.places).kept(set.kept).line(set.line));
+            assert!(
+                set.later.iter().all(|s| Duration::from_secs(*s) > cap.cap.wait),
+                "a clock step must be longer than the wait"
+            );
             let mut world = World {
                 cap: &cap,
                 set,
