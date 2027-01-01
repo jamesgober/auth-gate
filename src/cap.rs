@@ -1498,6 +1498,180 @@ mod tests {
         busy
     }
 
+    /// Sixteen known browsers in a circle, each from its own address with
+    /// 50 accounts in turn, coming back 1 ms after each answer, and a new
+    /// browser every half second from an address that never asked, on 2
+    /// places and the default line, each hash taking `hash` milliseconds.
+    /// For each new browser: the places others took while it stood, those
+    /// of them that went to known browsers waiting in the other lane, and
+    /// when it came, how many stood ahead of it in the other lane and how
+    /// many of those counted as fresh. Prints them, and gives back the
+    /// most places to others.
+    fn sixteen_in_a_circle(hash: u64) -> usize {
+        let cap = Cap::new(HashCap::new(2));
+        let base = Instant::now();
+        let ms = |t: u64| base + Duration::from_millis(t);
+        let mut s = State::default();
+        // Each thread: when it comes next, or the id it waits with.
+        let mut next: Vec<Option<u64>> = (0..16).map(Some).collect();
+        let mut tries = [0u32; 16];
+        let mut waiting: Vec<(u64, u64, usize, Claim)> = Vec::new();
+        let mut holds: Vec<(u64, Claim, bool, usize)> = Vec::new();
+        // New browsers: (came, takes when it came, places to overflow, ahead, fresh ahead).
+        let mut new: Vec<(u64, usize, usize, usize, usize)> = Vec::new();
+        let mut answers: Vec<String> = Vec::new();
+        let mut overflow = 0usize;
+        let mut most = 0;
+        let thread_of = |who: usize| who < 16;
+        let mut t_new = 800;
+        loop {
+            let come = next
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| c.map(|c| (c, i)))
+                .min();
+            let free = holds.iter().map(|h| h.0).min();
+            let give_up = waiting.iter().map(|w| w.0).min();
+            let newcomer = (new.len() < 20).then_some(t_new);
+            let Some(t) = [come.map(|c| c.0), free, give_up, newcomer]
+                .into_iter()
+                .flatten()
+                .min()
+            else {
+                break;
+            };
+            if t > 800 + 20 * 500 + 2_000 {
+                break;
+            }
+            if free == Some(t) {
+                let i = holds.iter().position(|h| h.0 == t).unwrap();
+                let (_, c, k, who) = holds.swap_remove(i);
+                cap.release_at(&mut s, c, k, ms(t));
+                if thread_of(who) {
+                    next[who] = Some(t + 1);
+                }
+            } else if newcomer == Some(t) {
+                t_new += 500;
+                let i = new.len();
+                let claim = made_up(50_000 + i as u32);
+                let takes = s.takes.len();
+                match cap.arrive(&mut s, claim, ms(t)) {
+                    Arrival::In(_) => {
+                        answers.push("in at once".to_string());
+                        new.push((t, takes, overflow, 0, 0));
+                        holds.push((t + hash, claim, false, 16 + i));
+                    }
+                    Arrival::Refused => {
+                        answers.push("BUSY at the door".to_string());
+                        new.push((t, takes, overflow, 0, 0));
+                    }
+                    Arrival::Waits(id, _, _) => {
+                        let me = s.waiting.iter().find(|w| w.id == id).unwrap();
+                        let mine = Cap::order(&s, me, ms(t));
+                        let ahead: Vec<&Waiter> = s
+                            .waiting
+                            .iter()
+                            .filter(|w| !w.known && w.id != id && Cap::order(&s, w, ms(t)) < mine)
+                            .collect();
+                        let fresh = ahead
+                            .iter()
+                            .filter(|w| Cap::waiter_rank(&s, w, ms(t)).is_none())
+                            .count();
+                        new.push((t, takes, overflow, ahead.len(), fresh));
+                        answers.push(String::new());
+                        waiting.push((t + 1_000, id, 16 + i, claim));
+                    }
+                }
+            } else if let Some((_, who)) = come.filter(|c| c.0 == t) {
+                next[who] = None;
+                tries[who] += 1;
+                let claim = Claim {
+                    account: Some(UserId::from_u128(
+                        1_000 + who as u128 * 50 + u128::from(tries[who] % 50),
+                    )),
+                    ..made_up(8_000 + who as u32)
+                };
+                match cap.arrive(&mut s, claim, ms(t)) {
+                    Arrival::In(k) => {
+                        if !k {
+                            overflow += 1;
+                        }
+                        holds.push((t + hash, claim, k, who));
+                    }
+                    Arrival::Refused => next[who] = Some(t + 1),
+                    Arrival::Waits(id, _, _) => waiting.push((t + 1_000, id, who, claim)),
+                }
+            } else {
+                let i = waiting.iter().position(|w| w.0 == t).unwrap();
+                let (_, id, who, _) = waiting.swap_remove(i);
+                let _ = cap.leave(&mut s, id);
+                if thread_of(who) {
+                    next[who] = Some(t + 1);
+                } else {
+                    let (_, takes, over, ahead, fresh) = new[who - 16];
+                    let others = s.takes.len() - takes;
+                    most = most.max(others);
+                    answers[who - 16] = format!(
+                        "BUSY out of time, {others} places to others ({} to known browsers \
+                         in the other lane), {ahead} ahead when it came, {fresh} of them fresh",
+                        overflow - over
+                    );
+                }
+            }
+            // Those handed a place take it; those pushed out hear Busy.
+            let mut done = Vec::new();
+            waiting.retain(|&(_, id, who, claim)| {
+                if !s.handed.contains(&id) && !s.pushed_out.contains(&id) {
+                    return true;
+                }
+                done.push((id, who, claim));
+                false
+            });
+            for (id, who, claim) in done {
+                let got = cap.leave(&mut s, id);
+                let known = got && s.holding.iter().any(|(c, k)| *c == claim && *k);
+                if thread_of(who) {
+                    if got {
+                        if !known {
+                            overflow += 1;
+                        }
+                        holds.push((t + hash, claim, known, who));
+                    } else {
+                        next[who] = Some(t + 1);
+                    }
+                } else {
+                    let (came, takes, over, ahead, fresh) = new[who - 16];
+                    let others = s.takes.len() - takes - usize::from(got);
+                    most = most.max(others);
+                    answers[who - 16] = format!(
+                        "{} after {} ms, {others} places to others ({} to known browsers in \
+                         the other lane), {ahead} ahead when it came, {fresh} of them fresh",
+                        if got { "in" } else { "BUSY pushed out" },
+                        t - came,
+                        overflow - over
+                    );
+                    if got {
+                        holds.push((t + hash, claim, false, who));
+                    }
+                }
+            }
+        }
+        println!("  sixteen known browsers in a circle, {hash} ms a hash:");
+        for (i, a) in answers.iter().enumerate() {
+            println!("    new browser {i}: {a}");
+        }
+        most
+    }
+
+    /// The circle of sixteen at four hash times, printed.
+    #[test]
+    fn sixteen_known_browsers_in_a_circle() {
+        for hash in [50, 90, 130, 200] {
+            let most = sixteen_in_a_circle(hash);
+            println!("  {hash} ms: most places to others {most}");
+        }
+    }
+
     /// Thirty known browsers from one address, with no flood, over 200
     /// sequences each: the mean and the most told `Busy`.
     #[test]
