@@ -94,6 +94,7 @@ fn a_mistyped_name() {
                 s.spawn(|| {
                     while !stop.load(Ordering::Relaxed) {
                         let _ = one(&l, Some(v4(7)), None, false);
+                        thread::sleep(Duration::from_millis(1));
                     }
                 });
             }

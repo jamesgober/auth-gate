@@ -1,4 +1,5 @@
-//! Model checks of `MemorySessions` under every interleaving loom finds.
+//! Model checks of `MemorySessions` and of the hash cap's hand-over under
+//! every interleaving loom finds.
 //! Run with `RUSTFLAGS="--cfg loom" cargo test --release --test loom`.
 #![cfg(loom)]
 
@@ -103,4 +104,11 @@ fn test_end_against_end_all_counts_once() {
         assert_eq!(u32::from(one) + all, 2, "each session ended exactly once");
         assert_eq!(store.live(), 0);
     });
+}
+
+/// A place freed at the moment its one waiter runs out of time: the waiter
+/// takes it or it stays free, never lost and never held twice.
+#[test]
+fn test_hash_cap_hand_over_against_time_out() {
+    loom::model(model_hand_over_against_time_out);
 }

@@ -6,10 +6,11 @@
 use core::fmt;
 use core::time::Duration;
 use std::collections::HashMap;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use crate::id::UserId;
+use crate::sync::{Condvar, Mutex, MutexGuard};
 
 /// How many password hashes may run at once, and how long a try waits for
 /// one. Set it with `AuthGateBuilder::hash_cap` or
@@ -245,7 +246,6 @@ impl Claim {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Waiter {
     id: u64,
     claim: Claim,
@@ -260,6 +260,8 @@ struct Waiter {
     came: Instant,
     /// When its address asked before that, if lately.
     before: Option<Instant>,
+    /// Wakes this waiter alone: for a place handed to it, or pushed out.
+    wake: Arc<Condvar>,
 }
 
 #[derive(Default)]
@@ -276,6 +278,8 @@ struct State {
     known_in_a_row: u32,
     /// Waiters pushed out of a full line.
     pushed_out: Vec<u64>,
+    /// Waiters handed a place: it is in `holding` already, theirs.
+    handed: Vec<u64>,
 }
 
 /// Keeps `map` below `REMEMBERED`: drops what `stale` says is over, and
@@ -296,7 +300,6 @@ fn make_room<K: Copy + Eq + core::hash::Hash>(
 pub(crate) struct Cap {
     cap: HashCap,
     state: Mutex<State>,
-    freed: Condvar,
 }
 
 impl fmt::Debug for Cap {
@@ -363,7 +366,6 @@ impl Cap {
         Self {
             cap,
             state: Mutex::new(State::default()),
-            freed: Condvar::new(),
         }
     }
 
@@ -472,6 +474,11 @@ impl Cap {
     }
 
     fn take(&self, s: &mut State, claim: Claim, known: bool) -> HashSlot<'_> {
+        Self::take_place(s, claim, known);
+        self.slot(claim, known)
+    }
+
+    fn take_place(s: &mut State, claim: Claim, known: bool) {
         if known {
             if s.waiting.iter().any(|w| !w.known && w.claim.client()) {
                 s.known_in_a_row += 1;
@@ -480,11 +487,41 @@ impl Cap {
             s.known_in_a_row = 0;
         }
         s.holding.push((claim, known));
+    }
+
+    const fn slot(&self, claim: Claim, known: bool) -> HashSlot<'_> {
         HashSlot {
             cap: Some(self),
             claim,
             known,
         }
+    }
+
+    /// Gives free places to whoever's turn it is, as long as somebody
+    /// waiting fits, and wakes only them. It runs under the lock whenever a
+    /// place is freed, the only thing that lets a waiter in: so a place is
+    /// never free while somebody who could take it waits, however slowly
+    /// that one wakes up.
+    fn hand_over(&self, s: &mut State, now: Instant) {
+        while let Some(id) = self.turn(s, now) {
+            let Some(i) = s.waiting.iter().position(|w| w.id == id) else {
+                break;
+            };
+            let w = s.waiting.swap_remove(i);
+            Self::take_place(s, w.claim, w.known);
+            s.handed.push(id);
+            w.wake.notify_one();
+        }
+        self.check(s);
+    }
+
+    /// No place is free while somebody waiting could take it. Checked
+    /// after every change in builds with debug assertions.
+    fn check(&self, s: &State) {
+        debug_assert!(
+            !s.waiting.iter().any(|w| self.room(s, w.claim, w.known)),
+            "a place is free while somebody who could take it waits"
+        );
     }
 
     pub(crate) fn acquire(&self, claim: Claim) -> Option<HashSlot<'_>> {
@@ -515,7 +552,7 @@ impl Cap {
             return Some(self.take(&mut s, claim, known));
         }
         if self.cap.wait.is_zero() {
-            return self.refuse(&s, now);
+            return self.refuse(&s);
         }
         // At most a share of the line per address and per /48, known
         // browsers and strangers apart. Without an address there is no
@@ -568,7 +605,7 @@ impl Cap {
                         break;
                     }
                     if !vouched || !self.push_out_stranger(&mut s, claim, near >= share) {
-                        return self.refuse(&s, now);
+                        return self.refuse(&s);
                     }
                 }
             }
@@ -590,14 +627,41 @@ impl Cap {
                 if ups >= self.cap.sign_up_line()
                     || (others >= line && !self.push_out_for_sign_up(&mut s))
                 {
-                    return self.refuse(&s, now);
+                    return self.refuse(&s);
                 }
             } else if others >= line && !self.push_out(&mut s, mine, now) {
-                return self.refuse(&s, now);
+                return self.refuse(&s);
             }
         }
+        let (id, wake) = Self::join(&mut s, claim, known, known_lane, vouched, now, mine);
+        // It found no room, so it isn't handed a place here; the check says
+        // so in builds with debug assertions.
+        self.check(&s);
+        InLine {
+            cap: self,
+            s: Some(s),
+            id,
+            claim,
+            known,
+            wake,
+            done: false,
+        }
+        .wait(now + self.cap.wait)
+    }
+
+    /// Puts a waiter in line: its id, and what wakes it alone.
+    fn join(
+        s: &mut State,
+        claim: Claim,
+        known: bool,
+        known_lane: bool,
+        vouched: bool,
+        now: Instant,
+        before: Option<Instant>,
+    ) -> (u64, Arc<Condvar>) {
         let id = s.next;
         s.next += 1;
+        let wake = Arc::new(Condvar::new());
         s.waiting.push(Waiter {
             id,
             claim,
@@ -605,45 +669,34 @@ impl Cap {
             known_lane,
             vouched,
             came: now,
-            before: mine,
+            before,
+            wake: Arc::clone(&wake),
         });
-        // The turn may have moved to somebody who is asleep again.
-        self.freed.notify_all();
-        let until = now + self.cap.wait;
-        loop {
-            if let Some(i) = s.pushed_out.iter().position(|w| *w == id) {
-                s.pushed_out.swap_remove(i);
-                return None;
-            }
-            let now = Instant::now();
-            if self.turn(&s, now) == Some(id) {
-                s.waiting.retain(|w| w.id != id);
-                let slot = self.take(&mut s, claim, known);
-                // Somebody else may fit too.
-                self.freed.notify_all();
-                return Some(slot);
-            }
-            if now >= until {
-                s.waiting.retain(|w| w.id != id);
-                self.freed.notify_all();
-                return None;
-            }
-            s = self
-                .freed
-                .wait_timeout(s, until - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
+        (id, wake)
     }
 
-    /// A refused try can still move the turn: its address asked, its
-    /// account used a first place, or the addresses remembered were cleared.
-    /// If that leaves somebody whose turn it is with a free place, they are
-    /// woken now, not at the next place freed.
-    fn refuse(&self, s: &State, now: Instant) -> Option<HashSlot<'_>> {
-        if self.turn(s, now).is_some() {
-            self.freed.notify_all();
+    /// Takes waiter `id` out of the line, under the lock: true if a place
+    /// was handed to it (the place is its own then), false if it was pushed
+    /// out or leaves with nothing. Whoever leaves, nobody else fits any
+    /// better for it: only a freed place lets a waiter in.
+    fn leave(&self, s: &mut State, id: u64) -> bool {
+        if let Some(i) = s.handed.iter().position(|w| *w == id) {
+            s.handed.swap_remove(i);
+            return true;
         }
+        if let Some(i) = s.pushed_out.iter().position(|w| *w == id) {
+            s.pushed_out.swap_remove(i);
+            return false;
+        }
+        s.waiting.retain(|w| w.id != id);
+        self.check(s);
+        false
+    }
+
+    /// A refused try can move the order (its address asked, its account
+    /// used a first place), but it frees no place, so it lets nobody in.
+    fn refuse(&self, s: &State) -> Option<HashSlot<'_>> {
+        self.check(s);
         None
     }
 
@@ -660,9 +713,7 @@ impl Cap {
             .max();
         match newest {
             Some((Some(at), out)) if mine.is_none_or(|m| m < at) => {
-                s.waiting.retain(|w| w.id != out);
-                s.pushed_out.push(out);
-                self.freed.notify_all();
+                Self::push_id(s, out);
                 true
             }
             _ => false,
@@ -694,9 +745,7 @@ impl Cap {
             .map(|(used, core::cmp::Reverse(id))| (used, id));
         match most {
             Some((theirs, out)) if used < theirs => {
-                s.waiting.retain(|w| w.id != out);
-                s.pushed_out.push(out);
-                self.freed.notify_all();
+                Self::push_id(s, out);
                 true
             }
             _ => false,
@@ -741,15 +790,27 @@ impl Cap {
         let Some(out) = out else {
             return false;
         };
-        s.waiting.retain(|w| w.id != out);
-        s.pushed_out.push(out);
-        self.freed.notify_all();
+        Self::push_id(s, out);
         true
+    }
+
+    /// Takes waiter `out` out of the line and wakes it: it gets `Busy`.
+    fn push_id(s: &mut State, out: u64) {
+        if let Some(i) = s.waiting.iter().position(|w| w.id == out) {
+            let w = s.waiting.swap_remove(i);
+            s.pushed_out.push(out);
+            w.wake.notify_one();
+        }
     }
 
     /// Frees a place.
     fn free(&self, claim: Claim, known: bool) {
         let mut s = lock(&self.state);
+        self.release(&mut s, claim, known);
+    }
+
+    /// Frees a place under the lock, and hands it to the next in line.
+    fn release(&self, s: &mut State, claim: Claim, known: bool) {
         if let Some(i) = s
             .holding
             .iter()
@@ -757,8 +818,71 @@ impl Cap {
         {
             s.holding.swap_remove(i);
         }
-        drop(s);
-        self.freed.notify_all();
+        self.hand_over(s, Instant::now());
+    }
+}
+
+/// A try waiting in line. However the wait ends (a place handed to it,
+/// pushed out, its time up, or a panic on its thread), it leaves the line
+/// in one piece: a place handed to it is taken, or freed for the next one,
+/// never lost.
+struct InLine<'a> {
+    cap: &'a Cap,
+    /// The lock, while this thread holds it.
+    s: Option<MutexGuard<'a, State>>,
+    id: u64,
+    claim: Claim,
+    known: bool,
+    wake: Arc<Condvar>,
+    done: bool,
+}
+
+impl<'a> InLine<'a> {
+    fn wait(mut self, until: Instant) -> Option<HashSlot<'a>> {
+        let cap: &'a Cap = self.cap;
+        let (id, claim, known) = (self.id, self.claim, self.known);
+        loop {
+            let mut s = match self.s.take() {
+                Some(s) => s,
+                None => lock(&cap.state),
+            };
+            let now = Instant::now();
+            // A place handed over goes before the end of the wait: under
+            // the lock, the two can't both happen and lose the place.
+            if s.handed.contains(&id) || s.pushed_out.contains(&id) || now >= until {
+                let got = cap.leave(&mut s, id);
+                self.done = true;
+                drop(s);
+                // Never `then_some`: a slot built and dropped frees a place.
+                return if got {
+                    Some(cap.slot(claim, known))
+                } else {
+                    None
+                };
+            }
+            let (s, _) = self
+                .wake
+                .wait_timeout(s, until - now)
+                .unwrap_or_else(PoisonError::into_inner);
+            self.s = Some(s);
+        }
+    }
+}
+
+impl Drop for InLine<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        // Only when the thread panicked while waiting.
+        let cap = self.cap;
+        let mut s = match self.s.take() {
+            Some(s) => s,
+            None => lock(&cap.state),
+        };
+        if cap.leave(&mut s, self.id) {
+            cap.release(&mut s, self.claim, self.known);
+        }
     }
 }
 
@@ -769,115 +893,202 @@ pub(crate) fn retry_pause() -> Duration {
     Duration::from_millis(1_000 + u64::from(r % 2_001))
 }
 
-#[cfg(test)]
+/// For the model checks only (`RUSTFLAGS="--cfg loom"`), never part of a
+/// normal build: a place is freed at the moment its one waiter runs out of
+/// time. The waiter either takes it or it stays free; it is never lost or
+/// held twice.
+#[cfg(loom)]
+#[doc(hidden)]
+pub fn model_hand_over_against_time_out() {
+    let cap = Arc::new(Cap::new(HashCap::new(2)));
+    let one = cap.acquire(test_claim(1)).expect("a place");
+    let two = cap.acquire(test_claim(2)).expect("a place");
+    let (id, wake) = cap.enqueue(test_claim(3));
+    let (claim, known) = (one.claim, one.known);
+    core::mem::forget(one);
+    let other = Arc::clone(&cap);
+    let freeing = loom::thread::spawn(move || other.free(claim, known));
+    let line = InLine {
+        cap: &*cap,
+        s: None,
+        id,
+        claim: test_claim(3),
+        known: false,
+        wake,
+        done: false,
+    };
+    // Its time is up already.
+    let got = line.wait(Instant::now());
+    freeing.join().expect("freed");
+    {
+        let s = lock(&cap.state);
+        assert!(s.waiting.is_empty() && s.handed.is_empty() && s.pushed_out.is_empty());
+        let mine = s
+            .holding
+            .iter()
+            .filter(|(c, _)| *c == test_claim(3))
+            .count();
+        assert_eq!(mine, usize::from(got.is_some()));
+        assert_eq!(s.holding.len(), 1 + mine);
+    }
+    drop(got);
+    drop(two);
+    assert!(lock(&cap.state).holding.is_empty());
+}
+
+/// A stranger at IPv4 address `i`.
+#[cfg(any(test, loom))]
+fn test_claim(i: u8) -> Claim {
+    let mut near = [0; 17];
+    near[0] = 4;
+    near[1] = i;
+    Claim {
+        account: None,
+        near: Some(near),
+        wide: None,
+        each: 0,
+    }
+}
+
+#[cfg(any(test, loom))]
+impl Cap {
+    /// Puts a stranger in line by hand, with no thread waiting yet.
+    fn enqueue(&self, claim: Claim) -> (u64, Arc<Condvar>) {
+        let mut s = lock(&self.state);
+        Self::join(&mut s, claim, false, false, false, Instant::now(), None)
+    }
+}
+
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use std::thread;
 
-    fn at(i: u8) -> Claim {
-        let mut near = [0; 17];
-        near[0] = 4;
-        near[1] = i;
-        Claim {
-            account: None,
-            near: Some(near),
-            wide: None,
-            each: 0,
+    use super::test_claim as at;
+
+    fn line<'a>(cap: &'a Cap, id: u64, wake: Arc<Condvar>, claim: Claim) -> InLine<'a> {
+        InLine {
+            cap,
+            s: None,
+            id,
+            claim,
+            known: false,
+            wake,
+            done: false,
         }
     }
 
-    /// A place comes free while the turn belongs to a waiter that has gone
-    /// back to sleep (the other's address asked again in between). A try
-    /// that joins the line wakes the waiters, so the one whose turn it is
-    /// takes the place at once instead of at the end of its wait.
+    /// A freed place is in the next waiter's hands before `drop` returns:
+    /// under the lock there is no moment with a free place and somebody
+    /// waiting who fits it.
     #[test]
-    fn joining_the_line_wakes_the_waiter_whose_turn_it_is() {
-        let cap = Cap::new(HashCap::new(2).wait(Duration::from_secs(3)));
-        let held = cap.acquire(at(1)).unwrap();
-        let _other = cap.acquire(at(2)).unwrap();
-        let waited = thread::scope(|s| {
-            let first = s.spawn(|| cap.acquire(at(3)).map(drop));
-            while lock(&cap.state).waiting.is_empty() {
-                thread::yield_now();
-            }
-            let second = s.spawn(|| {
-                let b = Instant::now();
-                cap.acquire(at(4)).map(|slot| {
-                    let w = b.elapsed();
-                    drop(slot);
-                    w
-                })
-            });
-            while lock(&cap.state).waiting.len() < 2 {
-                thread::yield_now();
-            }
-            thread::sleep(Duration::from_millis(50));
-            // Free a place without waking anybody, and let the first
-            // waiter's address ask again: the turn is the second's now.
-            {
-                let mut s = lock(&cap.state);
-                let i = s.holding.iter().position(|(c, _)| *c == at(1)).unwrap();
-                s.holding.swap_remove(i);
-                let near = at(3).near.unwrap();
-                s.tried.insert(near, Instant::now());
-            }
-            core::mem::forget(held);
-            // Somebody else joins the line.
-            let third = s.spawn(|| cap.acquire(at(5)).map(drop));
-            let waited = second.join().unwrap();
-            drop(_other);
-            let _ = (first.join(), third.join());
-            waited
-        });
-        let waited = waited.expect("the second got in");
-        assert!(waited < Duration::from_secs(1), "{waited:?}");
+    fn a_freed_place_is_handed_over_under_the_lock() {
+        let cap = Cap::new(HashCap::new(2));
+        let one = cap.acquire(at(1)).unwrap();
+        let _two = cap.acquire(at(2)).unwrap();
+        let (id, _wake) = cap.enqueue(at(3));
+        drop(one);
+        let s = lock(&cap.state);
+        assert!(s.waiting.is_empty());
+        assert_eq!(s.handed, [id]);
+        assert!(s.holding.iter().any(|(c, _)| *c == at(3)));
+        assert_eq!(s.holding.len(), 2);
     }
 
-    /// A place comes free without waking anybody. A try from an address
-    /// that already has its share of the line is refused, and since that
-    /// address asked again, the turn moves to the waiter from another
-    /// address. The refused try wakes the waiters, so that one takes the
-    /// place at once instead of at the end of a wait.
+    /// Two places freed, two waiters that fit: both are handed one.
     #[test]
-    fn a_refused_try_wakes_the_waiter_whose_turn_it_is() {
-        let cap = Cap::new(HashCap::new(2).wait(Duration::from_secs(3)));
-        let held = cap.acquire(at(1)).unwrap();
-        let other = cap.acquire(at(2)).unwrap();
-        let waiting = |n: usize| {
-            while lock(&cap.state).waiting.len() < n {
-                thread::yield_now();
-            }
-        };
-        let waited = thread::scope(|s| {
-            let first = s.spawn(|| cap.acquire(at(3)).map(drop));
-            waiting(1);
-            let second = s.spawn(|| cap.acquire(at(3)).map(drop));
-            waiting(2);
-            let elsewhere = s.spawn(|| {
+    fn every_place_freed_goes_to_somebody_who_fits() {
+        let cap = Cap::new(HashCap::new(2));
+        let one = cap.acquire(at(1)).unwrap();
+        let two = cap.acquire(at(2)).unwrap();
+        let (a, _wa) = cap.enqueue(at(3));
+        let (b, _wb) = cap.enqueue(at(4));
+        drop(one);
+        drop(two);
+        let mut s = lock(&cap.state);
+        s.handed.sort_unstable();
+        assert_eq!(s.handed, [a, b]);
+        assert!(s.waiting.is_empty());
+    }
+
+    /// The wait ends at the moment a place is handed over: the place is
+    /// taken, not lost.
+    #[test]
+    fn a_place_handed_over_as_the_wait_ends_is_taken() {
+        let cap = Cap::new(HashCap::new(2));
+        let one = cap.acquire(at(1)).unwrap();
+        let two = cap.acquire(at(2)).unwrap();
+        let (id, wake) = cap.enqueue(at(3));
+        drop(one);
+        let got = line(&cap, id, wake, at(3)).wait(Instant::now());
+        assert!(got.is_some(), "handed over before the time ran out");
+        drop(got);
+        drop(two);
+        let s = lock(&cap.state);
+        assert!(s.holding.is_empty() && s.handed.is_empty());
+    }
+
+    /// Time runs out with no place for it: it leaves the line and holds
+    /// nothing.
+    #[test]
+    fn a_wait_that_runs_out_leaves_nothing_behind() {
+        let cap = Cap::new(HashCap::new(2));
+        let _one = cap.acquire(at(1)).unwrap();
+        let _two = cap.acquire(at(2)).unwrap();
+        let (id, wake) = cap.enqueue(at(3));
+        assert!(line(&cap, id, wake, at(3)).wait(Instant::now()).is_none());
+        let s = lock(&cap.state);
+        assert!(s.waiting.is_empty() && s.handed.is_empty());
+        assert_eq!(s.holding.len(), 2);
+    }
+
+    /// A waiter pushed out is woken and gets `Busy` at once, not at the end
+    /// of its wait.
+    #[test]
+    fn a_waiter_pushed_out_is_woken_at_once() {
+        let cap = Cap::new(HashCap::new(2).wait(Duration::from_secs(30)));
+        let _one = cap.acquire(at(1)).unwrap();
+        let _two = cap.acquire(at(2)).unwrap();
+        let took = thread::scope(|s| {
+            let waiter = s.spawn(|| {
                 let b = Instant::now();
-                cap.acquire(at(4)).map(|slot| {
-                    let w = b.elapsed();
-                    drop(slot);
-                    w
-                })
+                let got = cap.acquire(at(3)).is_some();
+                (got, b.elapsed())
             });
-            waiting(3);
-            thread::sleep(Duration::from_millis(50));
-            // Free a place without waking anybody.
+            let id = loop {
+                if let Some(w) = lock(&cap.state).waiting.first() {
+                    break w.id;
+                }
+                thread::yield_now();
+            };
             {
                 let mut s = lock(&cap.state);
-                let i = s.holding.iter().position(|(c, _)| *c == at(1)).unwrap();
-                s.holding.swap_remove(i);
+                assert!(cap.push(&mut s, Some(id)));
             }
-            core::mem::forget(held);
-            // The first address has its share of the line: refused.
-            assert!(cap.acquire(at(3)).is_none());
-            let waited = elsewhere.join().unwrap();
-            drop(other);
-            let _ = (first.join(), second.join());
-            waited
+            waiter.join().unwrap()
         });
-        let waited = waited.expect("the other address got in");
-        assert!(waited < Duration::from_secs(1), "{waited:?}");
+        assert!(!took.0, "pushed out");
+        assert!(took.1 < Duration::from_secs(5), "{:?}", took.1);
+    }
+
+    /// A thread that panics while it waits leaves the line, and a place
+    /// handed to it goes to the next one.
+    #[test]
+    fn a_waiter_that_panics_passes_its_place_on() {
+        let cap = Cap::new(HashCap::new(2));
+        let one = cap.acquire(at(1)).unwrap();
+        let _two = cap.acquire(at(2)).unwrap();
+        let (gone, wake) = cap.enqueue(at(3));
+        let (next, _wake) = cap.enqueue(at(4));
+        drop(one);
+        // The first in line was handed the place; its thread unwinds
+        // before it takes it.
+        assert_eq!(lock(&cap.state).handed, [gone]);
+        drop(line(&cap, gone, wake, at(3)));
+        let s = lock(&cap.state);
+        assert_eq!(s.handed, [next]);
+        assert!(s.holding.iter().any(|(c, _)| *c == at(4)));
+        assert!(!s.holding.iter().any(|(c, _)| *c == at(3)));
+        assert!(s.waiting.is_empty());
     }
 }

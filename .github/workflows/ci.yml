@@ -67,7 +67,7 @@ jobs:
           done
 
   loom:
-    name: Loom (session store model)
+    name: Loom (session store and hash cap models)
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: "--cfg loom"
