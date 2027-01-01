@@ -101,9 +101,8 @@ use crate::sync::{Condvar, Mutex, MutexGuard};
 /// - Known browsers get in against strangers, but not against everybody:
 ///   somebody with hundreds of accounts of their own, signing in to each
 ///   with its password, can keep some known browsers waiting past the
-///   wait for as long as their accounts last; fewer when checks are slow,
-///   about sixty at 1.5 seconds a check on two places. Limits at sign-up
-///   are what stops that.
+///   wait for as long as their accounts last, and far fewer are enough
+///   when checks are slow. Limits at sign-up are what stops that.
 /// - A check slower than about [`known_wait`](Self::known_wait) refuses
 ///   known browsers too, and while checks are slow most tries from new
 ///   browsers are refused: the turns count places, not seconds. See
@@ -594,7 +593,9 @@ impl Cap {
     /// share of the places), then known browsers, then the others; among
     /// known browsers the account that used the fewest first places lately;
     /// then the network that had asked longest ago when it came (a known
-    /// browser past the known lane as if just now); then whoever came first.
+    /// browser past the known lane by its address's last ask if lately,
+    /// else ahead of every address that asked lately); then whoever came
+    /// first.
     fn order(s: &State, w: &Waiter, now: Instant) -> (bool, bool, Duration, Option<Instant>, u64) {
         let used = if w.known {
             used_lately(s, w.claim.account, now)
@@ -609,7 +610,7 @@ impl Cap {
     /// passed over once more; one that could and isn't first starts again
     /// from none. A new account's place counts only against other new
     /// accounts, and a place for a waiter's own account (its other try,
-    /// from another tab) doesn't count against it at all.
+    /// from another tab) starts its count again.
     ///
     /// For a place handed to waiter `taker` it also counts, for each waiter
     /// of the same kind who could have taken it, whether it came first: a
@@ -627,14 +628,15 @@ impl Cap {
         let firsts: Vec<(u64, bool)> = fits
             .iter()
             .filter(|w| !claim.sign_up() || w.claim.sign_up())
-            .filter(|w| claim.account.is_none() || w.claim.account != claim.account)
             .map(|w| {
                 let mine = Self::order(s, w, now);
                 // The one taking the place has left the line already: a
                 // waiter behind it in the order wasn't passed over.
                 let behind_taker =
                     taker.is_some_and(|t| t.kind() == w.kind() && Self::order(s, t, now) < mine);
-                let first = !behind_taker
+                let own = claim.account.is_some() && w.claim.account == claim.account;
+                let first = !own
+                    && !behind_taker
                     && !fits.iter().any(|o| {
                         o.id != w.id && o.kind() == w.kind() && Self::order(s, o, now) < mine
                     });
@@ -1972,9 +1974,6 @@ mod tests {
             (u128::from(a.finish()) << 64) | u128::from(b.finish())
         }
 
-        /// The network a client's asks count for, as the rules say it:
-        /// the IPv6 /48, or the IPv4 address. Worked out here, not by
-        /// the code under test.
         /// The account of `Who::Same`.
         const SAME: UserId = UserId::from_u128(999_999);
 
@@ -1991,6 +1990,9 @@ mod tests {
             now.checked_sub(RECENT).unwrap_or(now)
         }
 
+        /// The network a client's asks count for, as the rules say it:
+        /// the IPv6 /48, or the IPv4 address. Worked out here, not by
+        /// the code under test.
         fn net(claim: Claim) -> Option<[u8; 17]> {
             if claim.client() {
                 claim.wide.or(claim.near)
@@ -2712,10 +2714,6 @@ mod tests {
         }
     }
 
-    /// The rules model on small settings, in every test run. It fails if
-    /// any limit is passed, if any limit is never reached, or if a try
-    /// never goes in, waits, is refused or pushed out, or the others never
-    /// have their turn.
     /// Many places and a long line, by random walks only: 8 places, 16 in
     /// each lane, and walks long enough to fill them. No limit has to be
     /// reached here, but none may be passed.
@@ -2739,6 +2737,10 @@ mod tests {
         );
     }
 
+    /// The rules model on small settings, in every test run. It fails if
+    /// any limit is passed, if any limit is never reached, or if a try
+    /// never goes in, waits, is refused or pushed out, or the others never
+    /// have their turn.
     #[test]
     fn every_order_of_tries_keeps_the_rules() {
         let mut report = Vec::new();

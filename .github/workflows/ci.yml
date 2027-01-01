@@ -101,7 +101,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: The rules model
-        run: cargo test --release --lib every_order_of_tries_keeps_the_rules -- --nocapture
+        run: cargo test --release --lib the_rules -- --nocapture
         timeout-minutes: 20
       - name: Thirty people behind one address, sixteen known browsers in a circle
         run: cargo test --release --lib -- --nocapture thirty_people_behind_one_address sixteen_known_browsers_in_a_circle
