@@ -192,6 +192,11 @@ impl HashCap {
 
     /// How long a try waits for a place, counted from when it stands in
     /// line: the moment it takes to get there isn't counted.
+    ///
+    /// A known browser may be passed over once, so it can need about two
+    /// password checks, and a check is slowest when the server is busiest.
+    /// Set it to three checks or more, timed on your server while it is
+    /// busy: at 300 ms a check the default of one second is too short.
     #[must_use]
     pub const fn wait(mut self, wait: Duration) -> Self {
         self.wait = wait;
