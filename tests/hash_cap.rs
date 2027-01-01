@@ -96,6 +96,34 @@ fn timeline(places: usize) {
     }
 }
 
+/// Every honest try, in order: how long it took, the places others took
+/// while it stood in line, and for a `Busy` what it was by its time: at the
+/// door (no wait), out of time (the whole wait), or pushed out (between).
+fn each_try(wait: Duration) {
+    let log = log();
+    for (i, &(start, end, got)) in log.asked.iter().enumerate() {
+        let others = log
+            .holds
+            .iter()
+            .filter(|(a, _)| !log.honest_holds.contains(a) && *a > start && *a < end)
+            .count();
+        let w = end - start;
+        let what = if got {
+            "in"
+        } else if w < Duration::from_millis(5) {
+            "BUSY at the door"
+        } else if w >= wait {
+            "BUSY out of time"
+        } else {
+            "BUSY pushed out"
+        };
+        println!(
+            "  try {i}: {what} after {} ms, {others} places to others meanwhile",
+            w.as_millis()
+        );
+    }
+}
+
 thread_local! {
     static HONEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -935,13 +963,18 @@ fn strangers_get_a_place_while_known_browsers_keep_coming() {
             });
         }
         thread::sleep(HASH * 8);
+        HONEST.set(true);
         let waits = one_by_one(&l, &new_browsers(20), hash_from);
+        HONEST.set(false);
         stop.store(true, Ordering::Relaxed);
         waits
     });
     let (busy, longest) = report("sixteen known browsers in a circle: new browsers", &waits);
+    // The new browsers come from 10.0.195.80 on, one address each, none of
+    // which asked before; the known browsers from 10.0.31.64 on.
+    each_try(Duration::from_secs(1));
     let record = seen();
-    assert_eq!(busy, 0, "{waits:?}");
+    assert_eq!(busy, 0);
     // Every third place goes to a stranger: with 2 places, a hash and a
     // half as they really ran, and room for the rest.
     assert!(longest < record.hashes(4), "{longest:?}");
