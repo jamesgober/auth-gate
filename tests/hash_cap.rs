@@ -1364,10 +1364,12 @@ fn a_known_try_refused_at_its_48_still_uses_a_first_place() {
     );
 }
 
-/// Waiting addresses take turns by when they last asked: when one asks
-/// again while its first try waits, a later address goes before it.
+/// Waiting addresses take turns by when they had last asked when they
+/// came, and keep that turn: when one asks again while its first try
+/// waits, the new try goes behind a later address, and the first stays
+/// first.
 #[test]
-fn an_address_that_asks_again_goes_behind() {
+fn a_try_keeps_its_turn_when_its_address_asks_again() {
     let _alone = alone();
     let l = limits(HashCap::new(2).wait(Duration::from_secs(2)));
     let a = l.hash_slot(&at(1)).unwrap();
@@ -1390,7 +1392,7 @@ fn an_address_that_asks_again_goes_behind() {
         drop(b);
     });
     let order = order.into_inner().unwrap();
-    assert_eq!(order.first(), Some(&"second"), "{order:?}");
+    assert_eq!(order, ["first", "second", "first again"]);
 }
 
 fn sign_up_from(l: &SignInLimits) -> Option<Duration> {

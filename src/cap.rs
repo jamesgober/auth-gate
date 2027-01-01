@@ -299,6 +299,7 @@ struct Waiter {
     /// Waits in the known browsers' lane, and goes first as one.
     known: bool,
     /// When it came.
+    #[cfg(test)]
     came: Instant,
     /// Its rank in the other lane, fixed when it came: when its network
     /// asked before that, if lately, or the moment it came for a known
@@ -781,7 +782,13 @@ impl Cap {
                 return self.refuse(s);
             }
         }
-        let (id, wake) = Self::join(s, claim, known, now, mine);
+        let (id, wake) = Self::join(s, claim, known, mine);
+        #[cfg(test)]
+        {
+            if let Some(w) = s.waiting.iter_mut().find(|w| w.id == id) {
+                w.came = now;
+            }
+        }
         // It found no room, so it isn't handed a place here; the check says
         // so in builds with debug assertions.
         self.check(s);
@@ -837,7 +844,6 @@ impl Cap {
         s: &mut State,
         claim: Claim,
         known: bool,
-        now: Instant,
         before: Option<Instant>,
     ) -> (u64, Arc<Condvar>) {
         let id = s.next;
@@ -847,7 +853,8 @@ impl Cap {
             id,
             claim,
             known,
-            came: now,
+            #[cfg(test)]
+            came: Instant::now(),
             before,
             wake: Arc::clone(&wake),
             #[cfg(test)]
@@ -1113,7 +1120,7 @@ impl Cap {
     /// Puts a stranger in line by hand, with no thread waiting yet.
     fn enqueue(&self, claim: Claim) -> (u64, Arc<Condvar>) {
         let mut s = lock(&self.state);
-        Self::join(&mut s, claim, false, Instant::now(), None)
+        Self::join(&mut s, claim, false, None)
     }
 }
 
@@ -1956,11 +1963,11 @@ mod tests {
                     Step::Come(who) => {
                         let now = n.now;
                         let claim = self.claim(&mut n.s, who, now);
-                        let owed = self.door_owed(n, claim);
-                        let fresh = net(claim).is_none_or(|k| !n.asked.contains_key(&k));
                         // A new account of its own, or one with a first
                         // place left: a known browser when it comes.
                         let known = matches!(who, Who::Known(_) | Who::Tired(_) | Who::KnownBare);
+                        let owed = !known && self.door_owed(n, claim);
+                        let fresh = net(claim).is_none_or(|k| !n.asked.contains_key(&k));
                         match self.cap.arrive(&mut n.s, claim, now) {
                             Arrival::In(_) => self.ends[0] += 1,
                             Arrival::Waits(id, _, false) if claim.client() => {
@@ -2073,12 +2080,17 @@ mod tests {
                 }
             }
 
-            /// Whether a try must get a seat in line if it finds no place:
-            /// a client whose network (an IPv4 address, an IPv6 /48) hasn't
+            /// Whether a try that isn't a known browser must get a seat in
+            /// line if it finds no place (one past the known lane counts as
+            /// having asked just now): a client whose network (an IPv4 address, an IPv6 /48) hasn't
             /// asked lately and whose shares have room, while somebody in
-            /// the other lane signing in comes from a network that asked
-            /// since, or just before it came; or a new account below its
-            /// half of the line. From the model's own record of asks.
+            /// the other lane signing in wasn't fresh when it came (its
+            /// network had asked lately, or it is a known browser past the
+            /// known lane); or a new account below its half of the line.
+            /// Somebody fresh when it came stays fresh while it waits, so
+            /// that an honest neighbour isn't pushed out because somebody
+            /// else on its network asks after it. From the model's own
+            /// record of asks.
             fn door_owed(&self, n: &Node, claim: Claim) -> bool {
                 let c = &self.cap.cap;
                 let s = &n.s;
@@ -2101,7 +2113,7 @@ mod tests {
                     return false;
                 }
                 lane.iter()
-                    .any(|w| !w.claim.sign_up() && asked(net(w.claim), Some(w.came)))
+                    .any(|w| !w.claim.sign_up() && !n.fresh.contains(&w.id))
             }
 
             fn check(&mut self, n: &Node, path: &[Step], from: &str) {
