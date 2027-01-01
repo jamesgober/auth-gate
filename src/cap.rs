@@ -515,7 +515,7 @@ impl Cap {
             return Some(self.take(&mut s, claim, known));
         }
         if self.cap.wait.is_zero() {
-            return None;
+            return self.refuse(&s, now);
         }
         // At most a share of the line per address and per /48, known
         // browsers and strangers apart. Without an address there is no
@@ -568,7 +568,7 @@ impl Cap {
                         break;
                     }
                     if !vouched || !self.push_out_stranger(&mut s, claim, near >= share) {
-                        return None;
+                        return self.refuse(&s, now);
                     }
                 }
             }
@@ -590,10 +590,10 @@ impl Cap {
                 if ups >= self.cap.sign_up_line()
                     || (others >= line && !self.push_out_for_sign_up(&mut s))
                 {
-                    return None;
+                    return self.refuse(&s, now);
                 }
             } else if others >= line && !self.push_out(&mut s, mine, now) {
-                return None;
+                return self.refuse(&s, now);
             }
         }
         let id = s.next;
@@ -634,6 +634,17 @@ impl Cap {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+    }
+
+    /// A refused try can still move the turn: its address asked, its
+    /// account used a first place, or the addresses remembered were cleared.
+    /// If that leaves somebody whose turn it is with a free place, they are
+    /// woken now, not at the next place freed.
+    fn refuse(&self, s: &State, now: Instant) -> Option<HashSlot<'_>> {
+        if self.turn(s, now).is_some() {
+            self.freed.notify_all();
+        }
+        None
     }
 
     /// A full line: a newcomer whose address hasn't asked lately (or asked
@@ -819,6 +830,54 @@ mod tests {
             waited
         });
         let waited = waited.expect("the second got in");
+        assert!(waited < Duration::from_secs(1), "{waited:?}");
+    }
+
+    /// A place comes free without waking anybody. A try from an address
+    /// that already has its share of the line is refused, and since that
+    /// address asked again, the turn moves to the waiter from another
+    /// address. The refused try wakes the waiters, so that one takes the
+    /// place at once instead of at the end of a wait.
+    #[test]
+    fn a_refused_try_wakes_the_waiter_whose_turn_it_is() {
+        let cap = Cap::new(HashCap::new(2).wait(Duration::from_secs(3)));
+        let held = cap.acquire(at(1)).unwrap();
+        let other = cap.acquire(at(2)).unwrap();
+        let waiting = |n: usize| {
+            while lock(&cap.state).waiting.len() < n {
+                thread::yield_now();
+            }
+        };
+        let waited = thread::scope(|s| {
+            let first = s.spawn(|| cap.acquire(at(3)).map(drop));
+            waiting(1);
+            let second = s.spawn(|| cap.acquire(at(3)).map(drop));
+            waiting(2);
+            let elsewhere = s.spawn(|| {
+                let b = Instant::now();
+                cap.acquire(at(4)).map(|slot| {
+                    let w = b.elapsed();
+                    drop(slot);
+                    w
+                })
+            });
+            waiting(3);
+            thread::sleep(Duration::from_millis(50));
+            // Free a place without waking anybody.
+            {
+                let mut s = lock(&cap.state);
+                let i = s.holding.iter().position(|(c, _)| *c == at(1)).unwrap();
+                s.holding.swap_remove(i);
+            }
+            core::mem::forget(held);
+            // The first address has its share of the line: refused.
+            assert!(cap.acquire(at(3)).is_none());
+            let waited = elsewhere.join().unwrap();
+            drop(other);
+            let _ = (first.join(), second.join());
+            waited
+        });
+        let waited = waited.expect("the other address got in");
         assert!(waited < Duration::from_secs(1), "{waited:?}");
     }
 }

@@ -21,9 +21,116 @@ const HASH: Duration = Duration::from_millis(100);
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn alone() -> std::sync::MutexGuard<'static, ()> {
-    ONE_AT_A_TIME
+    let guard = ONE_AT_A_TIME
         .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *log() = Log::default();
+    guard
+}
+
+/// What `hash_from` saw in this test: when each place was held, and when
+/// each try that got one joined and got it. A slow machine makes every
+/// stand-in hash longer; what must never happen is a free place while
+/// somebody waits for it.
+#[derive(Default)]
+struct Log {
+    holds: Vec<(Instant, Instant)>,
+    waits: Vec<(Instant, Instant)>,
+    /// The waits of the honest tries `under_flood` makes.
+    honest: Vec<(Instant, Instant)>,
+}
+
+static LOG: std::sync::Mutex<Log> = std::sync::Mutex::new(Log {
+    holds: Vec::new(),
+    waits: Vec::new(),
+    honest: Vec::new(),
+});
+
+thread_local! {
+    static HONEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn log() -> std::sync::MutexGuard<'static, Log> {
+    LOG.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What the log says: the longest hash as it really ran, the longest
+/// stretch a place stood free while somebody waited, and the most places
+/// given to others while an honest try waited.
+struct Seen {
+    longest_hash: Duration,
+    longest_free: Duration,
+    most_before: usize,
+}
+
+fn seen(places: usize) -> Seen {
+    let log = log();
+    let longest_hash = log
+        .holds
+        .iter()
+        .map(|(a, b)| *b - *a)
+        .max()
+        .unwrap_or_default();
+    let mut longest_free = Duration::ZERO;
+    let mut most_before = 0;
+    for &(joined, got) in &log.honest {
+        most_before = most_before.max(
+            log.holds
+                .iter()
+                .filter(|(a, _)| *a > joined && *a < got)
+                .count(),
+        );
+    }
+    for &(joined, got) in &log.waits {
+        // Walk the wait from one change to the next.
+        let mut cuts: Vec<Instant> = log
+            .holds
+            .iter()
+            .flat_map(|&(a, b)| [a, b])
+            .filter(|t| *t > joined && *t < got)
+            .collect();
+        cuts.push(joined);
+        cuts.push(got);
+        cuts.sort();
+        let mut free = Duration::ZERO;
+        for w in cuts.windows(2) {
+            let mid = w[0] + (w[1] - w[0]) / 2;
+            let held = log
+                .holds
+                .iter()
+                .filter(|(a, b)| *a <= mid && mid < *b)
+                .count();
+            if held < places {
+                free += w[1] - w[0];
+                longest_free = longest_free.max(free);
+            } else {
+                free = Duration::ZERO;
+            }
+        }
+    }
+    let s = Seen {
+        longest_hash,
+        longest_free,
+        most_before,
+    };
+    println!(
+        "  longest hash {} ms, longest free place while waiting {} ms, most places to others while waiting {}",
+        s.longest_hash.as_millis(),
+        s.longest_free.as_millis(),
+        s.most_before
+    );
+    s
+}
+
+/// A place freed goes to the next in line at once: the wake-up of one
+/// thread, far less than half a hash even on a slow machine.
+fn no_place_stood_free(s: &Seen) {
+    assert!(
+        s.longest_free < HASH / 2,
+        "a place stood free for {:?}",
+        s.longest_free
+    );
 }
 
 fn limits(cap: HashCap) -> SignInLimits {
@@ -46,10 +153,20 @@ fn at(i: u32) -> Presented<'static> {
 fn hash_from(l: &SignInLimits, p: &Presented<'_>) -> Option<Duration> {
     let start = Instant::now();
     let slot = l.hash_slot(p);
-    let waited = start.elapsed();
+    let got = Instant::now();
+    let waited = got - start;
     match slot {
-        Ok(_slot) => {
+        Ok(slot) => {
             thread::sleep(HASH);
+            drop(slot);
+            let mut log = log();
+            log.holds.push((got, Instant::now()));
+            if !waited.is_zero() {
+                log.waits.push((start, got));
+                if HONEST.get() {
+                    log.honest.push((start, got));
+                }
+            }
             Some(waited)
         }
         Err(r) => {
@@ -83,6 +200,7 @@ fn under_flood(
         }
         // Let the flood fill the places and the line, each address served once.
         thread::sleep(HASH * 8);
+        HONEST.set(true);
         let waits = honest
             .iter()
             .map(|p| {
@@ -91,6 +209,7 @@ fn under_flood(
                 w
             })
             .collect();
+        HONEST.set(false);
         stop.store(true, Ordering::Relaxed);
         waits
     })
@@ -178,6 +297,8 @@ fn made_up_addresses_fill_the_line_but_not_for_known_browsers() {
                 .device(Some(c.as_bytes()))
         })
         .collect();
+    // Only the known browsers' waits count for the order below.
+    log().honest.clear();
     let made_up = AtomicU32::new(2_000_000);
     let waits = under_flood(
         &l,
@@ -186,8 +307,19 @@ fn made_up_addresses_fill_the_line_but_not_for_known_browsers() {
         &known,
     );
     let (busy, longest) = report("made-up addresses, known browsers", &waits);
+    let record = seen(2);
     assert_eq!(busy, 0);
-    assert!(longest < HASH * 2, "{longest:?}");
+    no_place_stood_free(&record);
+    // A known browser goes next, unless two known ones just went in a row:
+    // at most one stranger before it, and one more given its place at the
+    // moment it came. So at most two hashes as they really ran, and a
+    // wake-up.
+    assert!(
+        record.most_before <= 2,
+        "{} places to others first",
+        record.most_before
+    );
+    assert!(longest < record.longest_hash * 2 + HASH / 2, "{longest:?}");
 }
 
 #[test]
@@ -208,8 +340,11 @@ fn ten_people_at_the_same_moment_on_two_cores_all_get_in() {
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let (busy, longest) = report("ten at once, 2 places", &waits);
+    let record = seen(2);
     assert_eq!(busy, 0);
-    assert!(longest < HASH * 6, "{longest:?}");
+    no_place_stood_free(&record);
+    // The last waits four rounds of two hashes as they really ran.
+    assert!(longest < record.longest_hash * 4 + HASH / 2, "{longest:?}");
 }
 
 #[test]
@@ -984,8 +1119,14 @@ fn without_an_address_there_is_no_share_by_address() {
         all.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let (calm_busy, calm_longest) = report("no addresses, six new browsers at once", &calm);
+    let record = seen(4);
     assert_eq!(calm_busy, 0);
-    assert!(calm_longest < HASH * 2, "{calm_longest:?}");
+    no_place_stood_free(&record);
+    // Four go in, the other two wait for one hash as it really ran.
+    assert!(
+        calm_longest < record.longest_hash + HASH / 2,
+        "{calm_longest:?}"
+    );
     let strangers: Vec<Presented<'_>> = (0..20).map(|_| Presented::new()).collect();
     let waits = flood_of(
         &l,
