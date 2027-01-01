@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "auth-gate"
-version = "0.6.3"
+version = "0.6.4"
 
 # Minimum Supported Rust Version (MSRV)
 rust-version = "1.85"
@@ -32,7 +32,7 @@ documentation = "https://docs.rs/auth-gate"
 authors = ["James Gober <me@jamesgober.com>"]
 
 # Development-only packages and tool configuration are never published.
-exclude = ["/fuzz", "/.cargo"]
+exclude = ["/fuzz", "/.cargo", "/.github"]
 
 [package.metadata.docs.rs]
 all-features = true
