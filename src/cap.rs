@@ -578,8 +578,37 @@ impl Cap {
         )
     }
 
+    /// In tests, before a place is taken for `claim`: a waiter that could
+    /// have taken it and is the first of its kind among those who could is
+    /// passed over once more; one that could and isn't first starts again
+    /// from none. A new account's place counts only against other new
+    /// accounts.
+    #[cfg(test)]
+    fn count_passes(&self, s: &mut State, claim: Claim, now: Instant) {
+        let fits: Vec<&Waiter> = s
+            .waiting
+            .iter()
+            .filter(|w| self.room(s, w.claim, w.known))
+            .collect();
+        let firsts: Vec<(u64, bool)> = fits
+            .iter()
+            .filter(|w| !claim.sign_up() || w.claim.sign_up())
+            .map(|w| {
+                let mine = Self::order(s, w, now);
+                let first = !fits
+                    .iter()
+                    .any(|o| o.id != w.id && o.kind() == w.kind() && Self::order(s, o, now) < mine);
+                (w.id, first)
+            })
+            .collect();
+        for (id, first) in firsts {
+            let over = s.over.entry(id).or_insert(0);
+            *over = if first { *over + 1 } else { 0 };
+        }
+    }
+
     /// Takes a place for `claim`, as a known browser when `known`.
-    fn take_place(&self, s: &mut State, claim: Claim, known: bool, now: Instant) {
+    fn take_place(&self, s: &mut State, claim: Claim, known: bool) {
         #[cfg(test)]
         {
             s.taken += 1;
@@ -588,30 +617,6 @@ impl Cap {
                 .iter()
                 .any(|w| w.stranger() && self.room(s, w.claim, w.known));
             s.takes.push((known, claim.client(), stranger_fits));
-            // A waiter that could have taken this place and is the first of
-            // its kind among those who could is passed over once more; one
-            // that could and isn't first starts again from none. A new
-            // account's place counts only against other new accounts.
-            let fits: Vec<&Waiter> = s
-                .waiting
-                .iter()
-                .filter(|w| self.room(s, w.claim, w.known))
-                .collect();
-            let firsts: Vec<(u64, bool)> = fits
-                .iter()
-                .filter(|w| !claim.sign_up() || w.claim.sign_up())
-                .map(|w| {
-                    let mine = Self::order(s, w, now);
-                    let first = !fits.iter().any(|o| {
-                        o.id != w.id && o.kind() == w.kind() && Self::order(s, o, now) < mine
-                    });
-                    (w.id, first)
-                })
-                .collect();
-            for (id, first) in firsts {
-                let over = s.over.entry(id).or_insert(0);
-                *over = if first { *over + 1 } else { 0 };
-            }
         }
         if known {
             if s.waiting.iter().any(Waiter::stranger) {
@@ -644,7 +649,9 @@ impl Cap {
             let w = s.waiting.swap_remove(i);
             #[cfg(test)]
             s.passed.push((w.known, s.taken - w.joined_at));
-            self.take_place(s, w.claim, w.known, now);
+            #[cfg(test)]
+            self.count_passes(s, w.claim, now);
+            self.take_place(s, w.claim, w.known);
             s.handed.push(id);
             w.wake.notify_one();
         }
@@ -708,7 +715,9 @@ impl Cap {
         }
         // Straight in only when nobody waits who could take this place.
         if self.room(s, claim, known) && self.turn(s, now).is_none() {
-            self.take_place(s, claim, known, now);
+            #[cfg(test)]
+            self.count_passes(s, claim, now);
+            self.take_place(s, claim, known);
             return Arrival::In(known);
         }
         if self.cap.wait.is_zero() {
@@ -719,7 +728,9 @@ impl Cap {
         if known && !self.known_lane_room(s, claim, used, now) {
             known = false;
             if self.room(s, claim, false) && self.turn(s, now).is_none() {
-                self.take_place(s, claim, false, now);
+                #[cfg(test)]
+                self.count_passes(s, claim, now);
+                self.take_place(s, claim, false);
                 return Arrival::In(false);
             }
         }
@@ -1186,7 +1197,7 @@ mod tests {
             };
             {
                 let mut s = lock(&cap.state);
-                assert!(cap.push(&mut s, Some(id)));
+                Cap::push_id(&mut s, id);
             }
             waiter.join().unwrap()
         });
