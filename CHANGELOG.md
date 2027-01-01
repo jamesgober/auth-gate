@@ -13,6 +13,28 @@
 
 ---
 
+## [0.6.4] - 2027-01-01
+
+### Added
+
+- `HashCap::known_wait`: how long a known browser waits in its own lane,
+  4 seconds by default, never less than `wait`, and nobody waits when
+  `wait` is zero. Everybody else still waits up to `wait`, one second. A
+  longer wait costs nothing while checks are fast, since a waiter leaves as
+  soon as it gets a place, and it keeps known browsers getting in when a
+  busy server makes each check take seconds.
+
+### Changed
+
+- A known browser that finds the known lane full now waits in the other
+  lane behind everybody new and ahead of every address that asked lately,
+  unless its own address did too.
+- The README and the `HashCap` docs say how to set `known_wait` (three
+  checks or more, timed on your server while it is busy), what a slow
+  check still costs, and that kept places are outside every count.
+
+---
+
 ## [0.6.3] - 2027-01-01
 
 ### Before you update

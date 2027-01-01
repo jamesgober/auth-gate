@@ -236,9 +236,11 @@ impl HashCap {
 
     /// How many places only known browsers may take (at most all but one).
     /// Default none: with a line they go first anyway. Without one
-    /// ([`blocking`](Self::blocking)) a kept place is their way in. With a
-    /// kept place, known browsers that keep coming can hold all of them, and
-    /// the turns for strangers don't apply.
+    /// ([`blocking`](Self::blocking)) a kept place is their way in. A kept
+    /// place is outside every count: it goes only to a known browser,
+    /// whoever waits, so known browsers that keep coming can hold all of
+    /// them, and neither the turns for strangers nor the counts for new
+    /// accounts apply.
     #[must_use]
     pub fn kept(mut self, kept: u16) -> Self {
         self.kept = kept.min(self.places.saturating_sub(1));
