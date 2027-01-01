@@ -32,7 +32,7 @@ documentation = "https://docs.rs/auth-gate"
 authors = ["James Gober <me@jamesgober.com>"]
 
 # Development-only packages and tool configuration are never published.
-exclude = ["/fuzz", "/.cargo"]
+exclude = ["/fuzz", "/.cargo", "/.github"]
 
 [package.metadata.docs.rs]
 all-features = true

@@ -24,10 +24,11 @@ use crate::sync::{Condvar, Mutex, MutexGuard};
 ///
 /// 1. Two lanes. Known browsers (a signed cookie whose account has a first
 ///    place left) wait in one, everybody else in the other. A known browser
-///    that finds no room in the known lane waits in the other lane as one
-///    more stranger of its address, one that asked just now. New accounts hold at most half the places
-///    that aren't kept and wait in at most half the other lane, and always
-///    find that half.
+///    that finds no room in the known lane waits in the other lane as a
+///    stranger of its address: behind everybody new, and ahead of every
+///    address that asked lately, unless its own address did too. New
+///    accounts hold at most half the places that aren't kept and wait in at
+///    most half the other lane, and always find that half.
 /// 2. A freed place goes to the first in line who can take it: new accounts
 ///    below their share, then known browsers, then the others. After two
 ///    known places in a row while others signing in waited, the next goes to
@@ -96,7 +97,7 @@ use crate::sync::{Condvar, Mutex, MutexGuard};
 /// - Somebody on a new browser at a shared address (an office, a mobile
 ///   network) waits in the same share as every stranger there: while one
 ///   of them keeps asking, that person is mostly told `Busy`. So is a known
-///   browser past its address's share of the known lane.
+///   browser when the known lane, or its address's share of it, is full.
 /// - Known browsers get in against strangers, but not against everybody:
 ///   somebody with hundreds of accounts of their own, signing in to each
 ///   with its password, can keep some known browsers waiting past the
@@ -752,10 +753,11 @@ impl Cap {
             return self.refuse(s);
         }
         // Without room in the known lane a known browser waits in the other
-        // lane, as one more stranger of its address that asked just now.
+        // lane as a stranger of its address: behind anybody fresh, but
+        // ahead of every address that asked lately unless its own did.
         if known && !self.known_lane_room(s, claim, used, now) {
             known = false;
-            mine = Some(now);
+            mine = Some(mine.unwrap_or_else(|| now.checked_sub(RECENT).unwrap_or(now)));
             if self.room(s, claim, false) && self.turn(s, now).is_none() {
                 #[cfg(test)]
                 self.count_passes(s, claim, None, now);
@@ -1373,6 +1375,47 @@ mod tests {
         // The address's share there is full too, and a newcomer is its last.
         assert!(matches!(come(&cap, account_at(5, 1)), Arrival::Refused));
         assert!(matches!(come(&cap, at(2)), Arrival::Waits(_, _, false)));
+    }
+
+    /// A known lane full of rested accounts from a few addresses: an honest
+    /// known browser from a quiet address of its own waits in the other
+    /// lane, behind anybody fresh but ahead of the addresses that asked
+    /// lately, those that fill the known lane included.
+    #[test]
+    fn a_known_browser_from_a_quiet_address_goes_before_the_busy_ones() {
+        let cap = Cap::new(HashCap::new(2));
+        assert!(matches!(come(&cap, at(50)), Arrival::In(false)));
+        assert!(matches!(come(&cap, at(51)), Arrival::In(false)));
+        for n in 0..8 {
+            assert!(matches!(
+                come(&cap, account_at(n + 1, 1 + n as u8 / 2)),
+                Arrival::Waits(_, _, true)
+            ));
+        }
+        // Two more fresh accounts from the same addresses: no room in the
+        // known lane, so they wait in the other one.
+        let Arrival::Waits(busy_one, _, false) = come(&cap, account_at(9, 1)) else {
+            panic!("waits in the other lane");
+        };
+        let Arrival::Waits(busy_two, _, false) = come(&cap, account_at(10, 2)) else {
+            panic!("waits in the other lane");
+        };
+        let Arrival::Waits(honest, _, false) = come(&cap, account_at(11, 30)) else {
+            panic!("waits in the other lane");
+        };
+        // Two known places in a row, then the others' turn.
+        let mut s = lock(&cap.state);
+        cap.release_at(&mut s, at(50), false, Instant::now());
+        cap.release_at(&mut s, at(51), false, Instant::now());
+        let first_known = s.holding.iter().position(|(_, k)| *k);
+        assert!(first_known.is_some(), "{:?}", s.handed);
+        let (c, k) = s.holding[0];
+        cap.release_at(&mut s, c, k, Instant::now());
+        let last = *s.handed.last().unwrap();
+        assert_eq!(
+            last, honest,
+            "the others' turn went to {last}, not the honest one ({honest}); busy ones {busy_one}, {busy_two}"
+        );
     }
 
     /// A full other lane pushes out its last, whoever that is: a known
@@ -2108,8 +2151,8 @@ mod tests {
             }
 
             /// Whether a try that isn't a known browser must get a seat in
-            /// line if it finds no place (one past the known lane counts as
-            /// having asked just now): a client whose network (an IPv4 address, an IPv6 /48) hasn't
+            /// line if it finds no place (one past the known lane is never
+            /// fresh): a client whose network (an IPv4 address, an IPv6 /48) hasn't
             /// asked lately and whose shares have room, while somebody in
             /// the other lane signing in wasn't fresh when it came (its
             /// network had asked lately, or it is a known browser past the

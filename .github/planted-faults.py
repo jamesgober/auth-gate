@@ -58,7 +58,7 @@ PLANTS = [
     ),
     (
         "a known browser past the known lane keeps its address's rank",
-        "            mine = Some(now);\n",
+        "            mine = Some(mine.unwrap_or_else(|| now.checked_sub(RECENT).unwrap_or(now)));\n",
         "",
         FROM_FRESH,
     ),
@@ -72,7 +72,7 @@ PLANTS = [
             ".map(|w| (Self::waiter_rank(w), w.id))",
             "!Self::push_last(s, true, None))",
             "!Self::push_last(s, false, mine)",
-            "            mine = Some(now);\n",
+            "            mine = Some(mine.unwrap_or_else(|| now.checked_sub(RECENT).unwrap_or(now)));\n",
             "let mut mine = Self::rank(s, claim, now);",
             ".filter(|w| Cap::waiter_rank(w).is_none())",
         ],
