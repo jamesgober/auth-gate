@@ -28,19 +28,23 @@ fn alone() -> std::sync::MutexGuard<'static, ()> {
     guard
 }
 
-/// What the tries saw in this test: when each place was held, and when
-/// each honest try that `under_flood` makes joined and got one. That no
+/// What the tries saw in this test: when each place was held (up to the
+/// end of its hash, not the end of giving it back), how long each give-back
+/// took, and when each honest try that `under_flood` makes joined and got
+/// one. That no
 /// place is ever free while somebody who could take it waits is checked
 /// inside the cap itself, under its lock, after every change (in builds
 /// with debug assertions, as these tests run).
 #[derive(Default)]
 struct Log {
     holds: Vec<(Instant, Instant)>,
+    gives: Vec<Duration>,
     honest: Vec<(Instant, Instant)>,
 }
 
 static LOG: std::sync::Mutex<Log> = std::sync::Mutex::new(Log {
     holds: Vec::new(),
+    gives: Vec::new(),
     honest: Vec::new(),
 });
 
@@ -54,10 +58,11 @@ fn log() -> std::sync::MutexGuard<'static, Log> {
 }
 
 /// What the log says: the longest hash as it really ran (a slow machine
-/// makes every stand-in hash longer), and the most places given to others
-/// while an honest try waited.
+/// makes every stand-in hash longer), the longest give-back, and the most
+/// places given to others while an honest try waited.
 struct Seen {
     longest_hash: Duration,
+    longest_give: Duration,
     most_before: usize,
 }
 
@@ -82,22 +87,30 @@ fn seen() -> Seen {
         })
         .max()
         .unwrap_or(0);
+    let longest_give = log.gives.iter().max().copied().unwrap_or_default();
     println!(
-        "  longest hash {} ms, most places to others while waiting {most_before}",
-        longest_hash.as_millis()
+        "  longest hash {} ms, longest give-back {} us, most places to others while waiting \
+         {most_before}",
+        longest_hash.as_millis(),
+        longest_give.as_micros()
     );
     Seen {
         longest_hash,
+        longest_give,
         most_before,
     }
 }
 
-/// Holds `slot` for one stand-in hash, and logs it.
+/// Holds `slot` for one stand-in hash, and logs it: the hash ends before
+/// the place is given back, so a slow give-back never counts as a long hash.
 fn hold(slot: HashSlot<'_>, start: Instant, got: Instant) {
     thread::sleep(HASH);
+    let hashed = Instant::now();
     drop(slot);
+    let give = hashed.elapsed();
     let mut log = log();
-    log.holds.push((got, Instant::now()));
+    log.holds.push((got, hashed));
+    log.gives.push(give);
     if HONEST.get() && got > start {
         log.honest.push((start, got));
     }
@@ -150,6 +163,17 @@ fn under_flood(
     addr_of: impl Fn(u32, u32) -> u32 + Sync,
     honest: &[Presented<'_>],
 ) -> Vec<Option<Duration>> {
+    under_flood_pausing(l, flood, FLOOD_PAUSE, addr_of, honest)
+}
+
+/// `under_flood`, with the flood threads' pause between tries.
+fn under_flood_pausing(
+    l: &SignInLimits,
+    flood: u32,
+    pause: Duration,
+    addr_of: impl Fn(u32, u32) -> u32 + Sync,
+    honest: &[Presented<'_>],
+) -> Vec<Option<Duration>> {
     let stop = AtomicBool::new(false);
     thread::scope(|s| {
         for t in 0..flood {
@@ -158,7 +182,9 @@ fn under_flood(
                 let mut n = 0;
                 while !stop.load(Ordering::Relaxed) {
                     let _ = hash_from(l, &at(addr_of(t, n)));
-                    thread::sleep(FLOOD_PAUSE);
+                    if !pause.is_zero() {
+                        thread::sleep(pause);
+                    }
                     n += 1;
                 }
             });
@@ -225,21 +251,9 @@ fn ten_addresses_in_a_circle_wait_their_turn() {
     assert!(longest < record.hashes(2), "{longest:?}");
 }
 
-#[test]
-fn made_up_addresses_fill_the_line_but_not_for_known_browsers() {
-    let _alone = alone();
-    let l = limits(HashCap::new(2));
-    // Fifty threads, a new address for every try: a thousand and more.
-    let made_up = AtomicU32::new(1_000_000);
-    let strangers = under_flood(
-        &l,
-        50,
-        |_, _| made_up.fetch_add(1, Ordering::Relaxed),
-        &new_browsers(20),
-    );
-    let (busy, _) = report("made-up addresses, new browsers", &strangers);
-    println!("  honest new browsers refused: {busy} of 20");
-
+/// Twenty known browsers, one after another, while fifty threads try from
+/// a new made-up address every time, pausing `pause` between tries.
+fn known_among_made_up(l: &SignInLimits, pause: Duration) -> Vec<Option<Duration>> {
     // Known browsers: a cookie for each of 20 accounts.
     let cookies: Vec<String> = (0..20u32)
         .map(|i| {
@@ -267,12 +281,31 @@ fn made_up_addresses_fill_the_line_but_not_for_known_browsers() {
     // Only the known browsers' waits count for the order below.
     log().honest.clear();
     let made_up = AtomicU32::new(2_000_000);
-    let waits = under_flood(
+    under_flood_pausing(
+        l,
+        50,
+        pause,
+        |_, _| made_up.fetch_add(1, Ordering::Relaxed),
+        &known,
+    )
+}
+
+#[test]
+fn made_up_addresses_fill_the_line_but_not_for_known_browsers() {
+    let _alone = alone();
+    let l = limits(HashCap::new(2));
+    // Fifty threads, a new address for every try: a thousand and more.
+    let made_up = AtomicU32::new(1_000_000);
+    let strangers = under_flood(
         &l,
         50,
         |_, _| made_up.fetch_add(1, Ordering::Relaxed),
-        &known,
+        &new_browsers(20),
     );
+    let (busy, _) = report("made-up addresses, new browsers", &strangers);
+    println!("  honest new browsers refused: {busy} of 20");
+
+    let waits = known_among_made_up(&l, FLOOD_PAUSE);
     let (busy, longest) = report("made-up addresses, known browsers", &waits);
     let record = seen();
     assert_eq!(busy, 0, "a known browser was refused");
@@ -280,6 +313,29 @@ fn made_up_addresses_fill_the_line_but_not_for_known_browsers() {
     // at most one stranger before it, and one more given its place at the
     // moment it came. So at most two hashes as they really ran, and a
     // wake-up.
+    assert!(
+        record.most_before <= 2,
+        "{} places to others first",
+        record.most_before
+    );
+    assert!(longest < record.hashes(2), "{longest:?}");
+}
+
+/// The same with no pause at all: the flood threads do nothing but try.
+/// Places are still given back at once, and known browsers still get in.
+#[test]
+fn a_flood_that_never_pauses_keeps_no_place_from_being_given_back() {
+    let _alone = alone();
+    let l = limits(HashCap::new(2));
+    let waits = known_among_made_up(&l, Duration::ZERO);
+    let (busy, longest) = report("made-up addresses without a pause, known browsers", &waits);
+    let record = seen();
+    assert_eq!(busy, 0, "a known browser was refused");
+    assert!(
+        record.longest_give < HASH / 2,
+        "a place took {:?} to give back",
+        record.longest_give
+    );
     assert!(
         record.most_before <= 2,
         "{} places to others first",

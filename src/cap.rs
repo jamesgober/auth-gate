@@ -305,6 +305,10 @@ fn make_room<K: Copy + Eq + core::hash::Hash>(
 pub(crate) struct Cap {
     cap: HashCap,
     state: Mutex<State>,
+    /// Taken by a new try only while it waits for `state`: so at most one
+    /// new try at a time competes with a place being freed and a waiter
+    /// taking it, however many arrive. Freeing and waking never take it.
+    door: Mutex<()>,
 }
 
 impl fmt::Debug for Cap {
@@ -371,7 +375,14 @@ impl Cap {
         Self {
             cap,
             state: Mutex::new(State::default()),
+            door: Mutex::new(()),
         }
+    }
+
+    /// The state's lock for a new try: through the door.
+    fn enter(&self) -> MutexGuard<'_, State> {
+        let _door = self.door.lock().unwrap_or_else(PoisonError::into_inner);
+        lock(&self.state)
     }
 
     pub(crate) const fn config(&self) -> &HashCap {
@@ -384,7 +395,7 @@ impl Cap {
 
     /// A claim of its own, for a new account's password.
     pub(crate) fn sign_up(&self) -> Claim {
-        let mut s = lock(&self.state);
+        let mut s = self.enter();
         s.next += 1;
         Claim {
             account: None,
@@ -537,8 +548,9 @@ impl Cap {
                 known: false,
             });
         }
+        let mut s = self.enter();
+        // After the lock: time spent getting it is not taken from the wait.
         let now = Instant::now();
-        let mut s = lock(&self.state);
         let mine = Self::rank(&s, claim, now);
         if let Some(n) = claim.near.filter(|_| claim.client()) {
             make_room(&mut s.tried, |t| now.duration_since(t) >= RECENT);
