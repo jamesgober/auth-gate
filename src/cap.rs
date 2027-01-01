@@ -1198,6 +1198,53 @@ pub fn model_hand_over_against_time_out() {
     assert!(lock(&cap.state).holding.is_empty());
 }
 
+/// For the model checks only: a refusal before the body races a place
+/// being freed and handed to the one waiter. The refusal sees the cap
+/// either before the hand-over (full: refused, and the address counts as
+/// asked) or after it (a seat in line: not refused, nothing recorded), and
+/// no place is lost or held twice.
+#[cfg(loom)]
+#[doc(hidden)]
+#[allow(clippy::expect_used)]
+pub fn model_refuse_early_against_hand_over() {
+    let cap = Arc::new(Cap::new(HashCap::new(2).line(1)));
+    let one = cap.acquire(test_claim(1)).expect("a place");
+    let two = cap.acquire(test_claim(2)).expect("a place");
+    let (id, wake) = cap.enqueue(test_claim(3));
+    let (claim, known) = (one.claim, one.known);
+    core::mem::forget(one);
+    let other = Arc::clone(&cap);
+    let freeing = loom::thread::spawn(move || other.free(claim, known));
+    let refused = cap.refuse_early(test_claim(9));
+    let line = InLine {
+        cap: &cap,
+        s: None,
+        id,
+        claim: test_claim(3),
+        known: false,
+        wake,
+        done: false,
+    };
+    let got = line.wait(Instant::now());
+    freeing.join().expect("freed");
+    {
+        let s = lock(&cap.state);
+        assert!(s.waiting.is_empty() && s.handed.is_empty() && s.pushed_out.is_empty());
+        let nine = test_claim(9).network().expect("an address");
+        assert_eq!(s.tried.contains_key(&nine), refused);
+        let mine = s
+            .holding
+            .iter()
+            .filter(|(c, _)| *c == test_claim(3))
+            .count();
+        assert_eq!(mine, usize::from(got.is_some()));
+        assert_eq!(s.holding.len(), 1 + mine);
+    }
+    drop(got);
+    drop(two);
+    assert!(lock(&cap.state).holding.is_empty());
+}
+
 /// A stranger at IPv4 address `i`.
 #[cfg(any(test, loom))]
 fn test_claim(i: u8) -> Claim {

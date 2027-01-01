@@ -112,3 +112,10 @@ fn test_end_against_end_all_counts_once() {
 fn test_hash_cap_hand_over_against_time_out() {
     loom::model(model_hand_over_against_time_out);
 }
+
+/// A refusal before the body while a place is handed to the one waiter:
+/// refused only before the hand-over, and the place is never lost.
+#[test]
+fn test_hash_cap_refuse_early_against_hand_over() {
+    loom::model(model_refuse_early_against_hand_over);
+}
