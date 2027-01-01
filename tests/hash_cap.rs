@@ -941,7 +941,7 @@ fn strangers_get_a_place_while_known_browsers_keep_coming() {
     });
     let (busy, longest) = report("sixteen known browsers in a circle: new browsers", &waits);
     let record = seen();
-    assert_eq!(busy, 0);
+    assert_eq!(busy, 0, "{waits:?}");
     // Every third place goes to a stranger: with 2 places, a hash and a
     // half as they really ran, and room for the rest.
     assert!(longest < record.hashes(4), "{longest:?}");

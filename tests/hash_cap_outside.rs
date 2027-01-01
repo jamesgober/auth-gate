@@ -416,10 +416,11 @@ fn the_account_that_used_most_makes_room() {
     assert_eq!(got, [false, true, true]);
 }
 
-/// A known browser that waits with the strangers of its address isn't
-/// pushed out by a newcomer when the line is full.
+/// A known browser past its address's share of the known lane waits with
+/// the strangers of its address, and like them a newcomer from an address
+/// that hasn't asked pushes it out when that lane is full.
 #[test]
-fn a_newcomer_never_pushes_out_a_known_browser() {
+fn a_known_browser_waiting_with_the_strangers_can_be_pushed_out() {
     let _alone = alone();
     let l = limits(HashCap::new(2).line(2), PeerTrust::Real);
     let c = cookies(&l, 1, 4);
@@ -443,7 +444,9 @@ fn a_newcomer_never_pushes_out_a_known_browser() {
             .map(|t| t.join().unwrap())
             .collect::<Vec<_>>()
     });
-    assert_eq!(got, [true, true, true, true, false]);
+    // Known browsers 1 and 2 fill their address's share of the known lane;
+    // 3 waits in the other lane, and the second newcomer pushes it out.
+    assert_eq!(got, [true, true, false, true, true]);
 }
 
 /// One account holds one place at a time, from any address.

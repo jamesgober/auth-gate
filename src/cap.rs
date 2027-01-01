@@ -1662,6 +1662,17 @@ mod tests {
             roams: u32,
         }
 
+        /// The network a client's asks count for, as the rules say it:
+        /// the IPv6 /48, or the IPv4 address. Worked out here, not by
+        /// the code under test.
+        fn net(claim: Claim) -> Option<[u8; 17]> {
+            if claim.client() {
+                claim.wide.or(claim.near)
+            } else {
+                None
+            }
+        }
+
         fn near(code: u8) -> Claim {
             let mut near = [0; 17];
             near[0] = if code >= 10 { 6 } else { 4 };
@@ -1771,7 +1782,7 @@ mod tests {
                                 }
                             }
                         }
-                        if let Some(k) = claim.network() {
+                        if let Some(k) = net(claim) {
                             n.asked.entry(k).or_default().push(now);
                         }
                     }
@@ -1847,7 +1858,7 @@ mod tests {
                     k.and_then(|k| n.asked.get(&k))
                         .is_some_and(|times| times.iter().any(|t| Some(*t) != but))
                 };
-                if asked(claim.network(), None) {
+                if asked(net(claim), None) {
                     return false;
                 }
                 let (near, wide) = self.cap.in_line_at(s, claim, false);
@@ -1855,7 +1866,7 @@ mod tests {
                     return false;
                 }
                 lane.iter()
-                    .any(|w| !w.claim.sign_up() && asked(w.claim.network(), Some(w.came)))
+                    .any(|w| !w.claim.sign_up() && asked(net(w.claim), Some(w.came)))
             }
 
             fn check(&mut self, n: &Node, path: &[Step], from: &str) {

@@ -90,6 +90,9 @@ jobs:
       - name: The rules model
         run: cargo test --release --lib every_order_of_tries_keeps_the_rules -- --nocapture
         timeout-minutes: 20
+      - name: Thirty people behind one address
+        run: cargo test --release --lib thirty_people_behind_one_address -- --nocapture
+        timeout-minutes: 10
       - name: Each planted fault is caught
         run: python3 .github/planted-faults.py
         timeout-minutes: 60
