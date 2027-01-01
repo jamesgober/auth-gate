@@ -30,7 +30,7 @@
         <strong>MSRV is 1.85+</strong> (Rust 2024 edition). <code>#![forbid(unsafe_code)]</code>.
     </p>
     <blockquote>
-        <strong>Status: <code>0.6.2</code>, pre-release.</strong> Published on crates.io. The API may still change before 1.0.
+        <strong>Status: <code>0.6.3</code>, pre-release.</strong> Published on crates.io. The API may still change before 1.0.
     </blockquote>
 </div>
 
@@ -132,7 +132,35 @@ After a complete sign-in, every factor passed, the gate remembers the address fo
 
 They are personal data, and so is the known-browser cookie: it names the account in readable form and stays for a year, after sign-out too, so a shared computer keeps it. The store keeps only keyed digests, never the address. Call `forget_known_addresses(user)` when you delete an account.
 
-The limits don't make a refused sign-in cheap: each still costs a full Argon2id check, so that a refusal looks like any other failure. A flood of sign-ins is a CPU problem; put a rate limit in front of the login page. A shared `ThrottleStore` gets about 10 calls per sign-in, one after another, so give each a short timeout. `CodeStepLocked` can also come from the owner's own typos: the mail it sends should say "if this wasn't you".
+The limits don't make a refused sign-in cheap: each still costs a full Argon2id check, so that a refusal looks like any other failure. How many of those run at once is up to the hash cap below. A shared `ThrottleStore` gets about 10 calls per sign-in, one after another, so give each a short timeout. `CodeStepLocked` can also come from the owner's own typos: the mail it sends should say "if this wasn't you".
+
+### Password checks at once
+
+A password check is slow on purpose, so a crowd of sign-ins could take every core. The gate runs only so many at once, a quarter of the cores (from 2 to 8), and the rest wait in line for up to a second. When there's no room, the sign-in is refused with `FailureReason::Busy` before the name is even looked up. The message is "Too many sign-ins at the moment. Try again.", and `retry_after()` gives a pause of 1 to 3 seconds, a little random, so the tries turned away together don't come back together. Send it as `Retry-After`, keep what was typed, and a page can try again by itself.
+
+Who waits, and who goes first:
+
+- A known browser goes first, in a lane of its own. Each account has two first places and gets one back a minute, and every try uses one, whatever comes of it. So somebody who mistypes once still goes first, while cookies in one attacker's hands soon wait like strangers. The cookie counts for its own account whatever name comes with it. A cookie of an account that signed out everywhere, or was deleted, keeps its place until it ages: it is still a signed cookie.
+- While strangers wait, at most two known browsers in a row go ahead of them.
+- One address holds at most one check and a quarter of the line. IPv6 counts by /64, and by /48 with a quarter of the checks, since one customer often holds a whole /48. Known browsers count apart from strangers, so strangers behind the same address can't keep them out. An address that keeps asking goes behind the others.
+- A password change, by somebody who proved who they are, counts like the account's known browser.
+- New accounts hold at most half the checks and half the line, and always find that half, so sign-ups and sign-ins can't crowd each other out.
+- Without an address to trust (a Unix socket, or a proxy that sends none), the rules by address don't apply, and people signing in at once wait their turn. Set `PeerTrust::Real` where the address is real.
+
+What it can't promise: a flood from many real networks, each address new, looks like a crowd of new people, and somebody on a new browser waits among them; so does a flood with no address to trust. Somebody on a new browser at a shared address, such as an office or a mobile network, shares that address's place with every stranger there, and while one of them keeps asking, is mostly told `Busy`. A known browser gets in against strangers, but somebody with hundreds of accounts of their own, signing in to each with its password, can keep some known browsers waiting for as long as their accounts last. New accounts share their half without rules by address, so a few requests from one address can keep other sign-ups `Busy`: with open sign-up, limit sign-ups per address in front of it. A passkey needs no password check, so none of this touches it.
+
+`HashCap::new(places)` sets the number, `line` and `wait` the rest, `threads()` says how many threads it may hold at once (at most 24 with the default), and `HashCap::blocking()` is for threads that must not wait, such as an async runtime's: no line, one place kept for known browsers. A server that runs sign-ins on a pool needs more threads in it than `threads()`.
+
+```rust
+use auth_gate::{AuthGate, FailureReason, HashCap, SignIn};
+
+let gate = AuthGate::builder(keys).hash_cap(HashCap::default()).build()?;
+if let SignIn::Failed(f) = gate.sign_in(name, password, &client) {
+    if f.reason() == FailureReason::Busy {
+        // 503, Retry-After: f.retry_after(), f.message()
+    }
+}
+```
 
 ### Checking passwords yourself
 
@@ -178,7 +206,7 @@ match tried {
 
 The known-browser cookie comes only after every step. A cookie straight after the password would give somebody who has the password a known browser, and with it codes of its own, so say `Steps::PasswordThenCode` for every account with a code step. A code is checked only with a ticket from a right password in the last 5 minutes, at most 3 wrong ones a ticket, and a new password voids the ticket. Forget the ticket once a code was right. The account's codes are counted together, with one count of their own for all its known browsers, however many cookies there are. Choose `check_recovery_code` by the shape of the code, never because the form says so: recovery codes have a count of 1,000 an hour, since each works once and they are long. Refusing an authenticator code that was used before is your part.
 
-Pass `None` as the user for a name without an account: it is counted the same way. A try dropped without an answer counts as wrong; `give_back` is for a store error or a right password on an account that may not sign in. Every refusal, and every name without an account, should still cost one full password hash against a dummy value, so a refusal looks and takes like a wrong password. `check_confirm` counts a password asked again in a session. `password_set` gives the browser that set a new password its cookie and voids the others, so the version must change with the password: it refuses an empty one, or the same as the old. Pass `None` as the old one only for an account's first password. The limits send their own signals; `SignInFailed`, `FactorFailed` and `SignInBlocked` for a banned account are yours to send.
+Take a place in the hash cap first, with `limits.hash_slot(&client)`, and hash while you hold it; `hash_slot_sign_up()` is for a new account's password, and `hash_slot_for(user, &client)` for a new password of somebody who proved who they are. When there's no room it refuses with the reason `FailureReason::Busy` and a `retry_after()`. Pass `None` as the user for a name without an account: it is counted the same way. A try dropped without an answer counts as wrong; `give_back` is for a store error or a right password on an account that may not sign in. Every refusal, and every name without an account, should still cost one full password hash against a dummy value, so a refusal looks and takes like a wrong password. `check_confirm` counts a password asked again in a session. `password_set` gives the browser that set a new password its cookie and voids the others, so the version must change with the password: it refuses an empty one, or the same as the old. Pass `None` as the old one only for an account's first password. The limits send their own signals; `SignInFailed`, `FactorFailed` and `SignInBlocked` for a banned account are yours to send.
 
 ## A passkey before a dangerous action
 

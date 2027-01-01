@@ -1497,6 +1497,14 @@ impl Limits {
         }
     }
 
+    /// The addresses `peer` counts as for the hash cap: its /64 (or IPv4
+    /// address) and its IPv6 /48, `None` when it isn't a usable client
+    /// address.
+    pub(crate) fn near(&self, peer: Option<IpAddr>) -> (Option<[u8; 17]>, Option<[u8; 17]>) {
+        self.address(peer)
+            .map_or((None, None), |p| (Some(p.near), p.wide))
+    }
+
     fn give_back_all(&self, places: &[(ThrottleKey, Place)]) {
         for (k, p) in places {
             let _ = self.store.give_back(k, *p);

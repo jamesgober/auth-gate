@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crypt_io::Zeroizing;
 
 use crate::{
+    cap::HashCap,
     challenge::{self, Challenge, Purpose},
     device::{self, DeviceToken, Known},
     error::{AuthError, StoreError},
@@ -333,6 +334,10 @@ pub enum FailureReason {
     Passkey(PasskeyError),
     /// A store could not answer.
     Unavailable,
+    /// Too many password hashes at once: no place came free in time (see
+    /// [`HashCap`](crate::HashCap)). Nothing was checked or counted. Its
+    /// message is [`BUSY_MESSAGE`](crate::BUSY_MESSAGE).
+    Busy,
 }
 
 /// A refused sign-in step.
@@ -352,10 +357,22 @@ impl Failure {
         self.reason
     }
 
-    /// What to show the user: the same text for every reason.
+    /// For [`Busy`](FailureReason::Busy): a short, slightly random pause
+    /// (1 to 3 seconds) after which a page may try again by itself.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<Duration> {
+        (self.reason == FailureReason::Busy).then(crate::cap::retry_pause)
+    }
+
+    /// What to show the user: the same text for every reason but
+    /// [`Busy`](FailureReason::Busy), which depends only on how busy the
+    /// program is and says so ([`BUSY_MESSAGE`](crate::BUSY_MESSAGE)).
     #[must_use]
     pub const fn message(&self) -> &'static str {
-        FAILURE_MESSAGE
+        match self.reason {
+            FailureReason::Busy => crate::cap::BUSY_MESSAGE,
+            _ => FAILURE_MESSAGE,
+        }
     }
 }
 
@@ -385,9 +402,21 @@ pub struct AuthGateBuilder {
     throttle: Option<Arc<dyn ThrottleStore>>,
     limits: ThrottlePolicy,
     trust: PeerTrust,
+    cap: HashCap,
 }
 
 impl AuthGateBuilder {
+    /// How many password hashes run at once, and how long a sign-in waits
+    /// for one (see [`HashCap`]). The default waits in the caller's thread,
+    /// up to a second: right when sign-ins run on a thread pool (with
+    /// web-net 0.17 or later, routes marked `.work(WorkClass::Io)`). A
+    /// sign-in handler that runs on an event loop takes
+    /// [`HashCap::blocking`]: no waiting, `Busy` at once.
+    pub const fn hash_cap(mut self, cap: HashCap) -> Self {
+        self.cap = cap;
+        self
+    }
+
     /// Where accounts live. Default: a new [`MemoryIdentities`].
     pub fn identities(mut self, store: Arc<dyn IdentityStore>) -> Self {
         self.identities = Some(store);
@@ -465,7 +494,8 @@ impl AuthGateBuilder {
         let mut lim = SignInLimits::builder(self.keys)
             .throttle_policy(self.limits)
             .peer_trust(self.trust)
-            .session_life(self.session.absolute);
+            .session_life(self.session.absolute)
+            .hash_cap(self.cap);
         if let Some(store) = self.throttle {
             lim = lim.throttle_store(store);
         }
@@ -555,6 +585,7 @@ impl AuthGate {
             throttle: None,
             limits: ThrottlePolicy::default(),
             trust: PeerTrust::default(),
+            cap: HashCap::default(),
         }
     }
 
@@ -592,6 +623,19 @@ impl AuthGate {
     #[must_use]
     pub fn throttle_policy(&self) -> &ThrottlePolicy {
         &self.lim.limits.policy
+    }
+
+    /// The hash cap in force.
+    #[must_use]
+    pub const fn hash_cap(&self) -> &HashCap {
+        self.lim.hash_cap()
+    }
+
+    /// The account a known-browser cookie names, by its signature and age
+    /// alone (see [`SignInLimits::known_browser`]).
+    #[must_use]
+    pub fn known_browser(&self, cookie: &[u8]) -> Option<UserId> {
+        self.lim.known_browser(cookie)
     }
 
     /// Whether the gate counts by client address: [`PeerTrust::Real`], or
@@ -819,6 +863,11 @@ impl AuthGate {
     /// connection-serving thread.
     #[must_use]
     pub fn sign_in(&self, identifier: &str, password: &str, p: &Presented<'_>) -> SignIn {
+        // A place to hash first, before the name is looked up, so `Busy`
+        // never depends on the name.
+        let Ok(_slot) = self.lim.hash_slot(p) else {
+            return failed(FailureReason::Busy);
+        };
         let now = self.lim.clock.now();
         let Ok(id) = Identifier::new(identifier) else {
             let _ = self.hasher.dummy_check();
@@ -1144,12 +1193,15 @@ impl AuthGate {
 
     // ------------------------------------------------------------ accounts
 
-    /// Hash a password under the policy (for a store adapter's sign-up).
+    /// Hash a password under the policy (for a store adapter's sign-up). It
+    /// counts as a new account's in the hash cap (see [`HashCap`]).
     ///
     /// # Errors
     ///
-    /// [`AuthError::InvalidInput`] for a length outside the policy.
+    /// [`AuthError::InvalidInput`] for a length outside the policy;
+    /// [`AuthError::Busy`] when no place came free in time.
     pub fn hash_password(&self, password: &str) -> Result<PasswordHash, AuthError> {
+        let _slot = self.lim.hash_slot_sign_up().map_err(|_| AuthError::Busy)?;
         self.hasher.hash(password)
     }
 
@@ -1158,7 +1210,8 @@ impl AuthGate {
     /// # Errors
     ///
     /// [`AuthError::InvalidInput`] for a bad identifier or password;
-    /// [`StoreError::AlreadyExists`] if the identifier is taken.
+    /// [`StoreError::AlreadyExists`] if the identifier is taken;
+    /// [`AuthError::Busy`] when no place came free in time.
     pub fn create_account(
         &self,
         identifier: &str,
@@ -1167,7 +1220,7 @@ impl AuthGate {
         roles: &[&str],
     ) -> Result<UserId, AuthError> {
         let identifier = Identifier::new(identifier)?;
-        let password = Some(self.hasher.hash(password)?);
+        let password = Some(self.hash_password(password)?);
         Ok(self.identities.create(NewAccount {
             identifier,
             password,
@@ -1191,7 +1244,9 @@ impl AuthGate {
     ///
     /// # Errors
     ///
-    /// As [`hash_password`](Self::hash_password), or [`AuthError::Store`]
+    /// [`AuthError::InvalidInput`] for a length outside the policy;
+    /// [`AuthError::Busy`] when no place came free in time (it counts like
+    /// a try from the account's known browser); [`AuthError::Store`]
     /// when the password could not be stored, or [`AuthError::Random`] for
     /// the token. [`AuthError::SessionsLeft`] when the password is changed
     /// but the sessions could not be ended, after one more try: end them
@@ -1202,7 +1257,12 @@ impl AuthGate {
         new_password: &str,
         p: &Presented<'_>,
     ) -> Result<DeviceToken, AuthError> {
+        let slot = self
+            .lim
+            .hash_slot_for(user, p)
+            .map_err(|_| AuthError::Busy)?;
         let hash = self.hasher.hash(new_password)?;
+        drop(slot);
         let tag = device::password_tag(&self.lim.keys, Some(&hash));
         self.identities.set_password(user, hash)?;
         let now = self.lim.clock.now();
@@ -1253,6 +1313,9 @@ impl AuthGate {
         p: &Presented<'_>,
     ) -> Result<DeviceToken, Failure> {
         let refuse = |reason| Err(Failure { reason });
+        let Ok(_slot) = self.lim.hash_slot(p) else {
+            return refuse(FailureReason::Busy);
+        };
         let now = self.lim.clock.now();
         let id = session;
         let session = Some(session);

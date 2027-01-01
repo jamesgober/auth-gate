@@ -13,6 +13,34 @@
 
 ---
 
+## [0.6.3] - 2027-01-01
+
+### Before you update
+
+- If you use gatekeeper-io 0.11, update it to 0.12: 0.11 builds with
+  auth-gate 0.6.3 as well, but it shows a busy sign-in as a wrong password.
+
+### Added
+
+- `HashCap`: how many password checks run at once (a quarter of the cores,
+  from 2 to 8), with a line of up to a second for the rest. Known browsers
+  wait in a lane of their own, with two first places per account that come
+  back one a minute. Addresses share fairly, IPv6 by /64 and /48, known
+  browsers and strangers apart. A password change counts like the
+  account's known browser, and new accounts have half the checks and half
+  the line of their own. Without an address to trust, the rules by
+  address are off. `AuthGateBuilder::hash_cap` and
+  `SignInLimitsBuilder::hash_cap` set it; `HashCap::blocking` is for
+  threads that must not wait, `HashCap::none` turns it off.
+- `FailureReason::Busy` (for `Failure` and `Refused`) and `AuthError::Busy`
+  when there's no room, with `retry_after()`: 1 to 3 seconds, a little
+  random. The message is `BUSY_MESSAGE`. Nothing is looked up before it.
+- `SignInLimits::hash_slot`, `hash_slot_sign_up` and `hash_slot_for` for a
+  program that checks passwords itself.
+- `AuthGate::known_browser` and `SignInLimits::known_browser`: the account
+  a known-browser cookie is signed for, checking only the signature and its
+  age.
+
 ## [0.6.2] - 2026-12-31
 
 ### Before you update

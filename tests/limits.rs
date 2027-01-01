@@ -29,6 +29,9 @@ fn world_with(trust: PeerTrust, store: Arc<dyn ThrottleStore>) -> World {
         .signals(signals.clone())
         .peer_trust(trust)
         .throttle_store(store)
+        // These tests send many tries at once from one address; the hash
+        // cap has tests of its own.
+        .hash_cap(HashCap::none())
         .build()
         .unwrap();
     World {

@@ -88,6 +88,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod cap;
 mod challenge;
 mod codec;
 mod device;
@@ -112,6 +113,7 @@ mod token;
 pub mod webauthn;
 
 pub use crate::{
+    cap::{BUSY_MESSAGE, HashCap, HashSlot},
     challenge::Challenge,
     device::{DEVICE_TTL, DeviceToken},
     error::{AuthError, StoreError},

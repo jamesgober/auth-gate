@@ -7,6 +7,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use crate::{
+    cap::{BUSY_MESSAGE, Cap, Claim, HashCap, HashSlot},
     device::{self, DeviceToken, Known},
     error::AuthError,
     gate::{
@@ -124,6 +125,7 @@ pub struct SignInLimits {
     signals: Arc<dyn SignalSink>,
     pub(crate) clock: Arc<dyn Clock>,
     session_life: Duration,
+    pub(crate) cap: Cap,
 }
 
 impl fmt::Debug for SignInLimits {
@@ -145,6 +147,7 @@ pub struct SignInLimitsBuilder {
     signals: Option<Arc<dyn SignalSink>>,
     clock: Option<Arc<dyn Clock>>,
     session_life: Duration,
+    cap: HashCap,
 }
 
 impl fmt::Debug for SignInLimitsBuilder {
@@ -197,6 +200,15 @@ impl SignInLimitsBuilder {
         self
     }
 
+    /// How many password hashes run at once, for
+    /// [`SignInLimits::hash_slot`]. Default [`HashCap::default`], for
+    /// sign-ins handled on a thread pool; [`HashCap::blocking`] for a
+    /// handler on an event loop.
+    pub const fn hash_cap(mut self, cap: HashCap) -> Self {
+        self.cap = cap;
+        self
+    }
+
     /// Build.
     ///
     /// # Errors
@@ -216,6 +228,7 @@ impl SignInLimitsBuilder {
                 .unwrap_or_else(|| Arc::new(MemorySignals::default())),
             clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
             session_life: self.session_life,
+            cap: Cap::new(self.cap),
         };
         if limits.limits.trust == PeerTrust::Unknown {
             let now = limits.clock.now();
@@ -295,11 +308,22 @@ impl Refused {
     pub const fn reason(&self) -> FailureReason {
         self.reason
     }
+
+    /// For [`Busy`](FailureReason::Busy): a short, slightly random pause
+    /// (1 to 3 seconds) after which a page may try again by itself.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<Duration> {
+        (self.reason == FailureReason::Busy).then(crate::cap::retry_pause)
+    }
 }
 
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(crate::gate::FAILURE_MESSAGE)
+        f.write_str(if self.reason == FailureReason::Busy {
+            BUSY_MESSAGE
+        } else {
+            crate::gate::FAILURE_MESSAGE
+        })
     }
 }
 
@@ -368,6 +392,7 @@ impl SignInLimits {
             signals: None,
             clock: None,
             session_life: Duration::from_secs(12 * 3600),
+            cap: HashCap::default(),
         }
     }
 
@@ -375,6 +400,95 @@ impl SignInLimits {
     #[must_use]
     pub const fn throttle_policy(&self) -> &ThrottlePolicy {
         &self.limits.policy
+    }
+
+    /// The hash cap in force.
+    #[must_use]
+    pub const fn hash_cap(&self) -> &HashCap {
+        self.cap.config()
+    }
+
+    /// A place to hash in, for the client in `p`: take it before
+    /// [`check`](Self::check) and before any password hash, the dummy one
+    /// too, and hold it until the hashing is done. One slot may cover
+    /// several hashes of one request. A known browser (by its cookie's
+    /// signature and age) may use a kept place.
+    ///
+    /// # Errors
+    ///
+    /// A [`Refused`] with [`FailureReason::Busy`] when no place came free
+    /// in time: show [`BUSY_MESSAGE`], and hash nothing.
+    pub fn hash_slot(&self, p: &Presented<'_>) -> Result<HashSlot<'_>, Refused> {
+        self.cap
+            .acquire(self.claim(p))
+            .ok_or(refused(FailureReason::Busy))
+    }
+
+    /// A place to hash a new account's password. New accounts together
+    /// hold at most half the places and wait in at most half the line, and
+    /// always find that half, so sign-ups and sign-ins can't crowd each
+    /// other out.
+    ///
+    /// # Errors
+    ///
+    /// As [`hash_slot`](Self::hash_slot).
+    pub fn hash_slot_sign_up(&self) -> Result<HashSlot<'_>, Refused> {
+        self.cap
+            .acquire(self.cap.sign_up())
+            .ok_or(refused(FailureReason::Busy))
+    }
+
+    /// A place to hash a new password for `user`, who proved who they are
+    /// (signed in, or came with a reset link). It counts like a try from
+    /// the account's known browser and uses one of `user`'s first places,
+    /// the same two its known browsers share, one back a minute; no cookie
+    /// plays a part. So calling it again and again gives no better place
+    /// than the account's own browsers have: past two a minute it waits
+    /// like a stranger.
+    ///
+    /// Pass the user whose password changes. With the wrong one, the worst
+    /// is that this try waits as that user's known browser and uses one of
+    /// their first places, so their own browsers may wait like strangers
+    /// for up to two minutes; nothing is checked or counted against them.
+    ///
+    /// # Errors
+    ///
+    /// As [`hash_slot`](Self::hash_slot).
+    pub fn hash_slot_for(&self, user: UserId, p: &Presented<'_>) -> Result<HashSlot<'_>, Refused> {
+        self.cap
+            .acquire(self.claim_of(Some(user), p))
+            .ok_or(refused(FailureReason::Busy))
+    }
+
+    /// Whatever name is tried, a cookie's try is charged to the account the
+    /// cookie belongs to, before any lookup.
+    fn claim(&self, p: &Presented<'_>) -> Claim {
+        self.claim_of(self.cookie_account(p), p)
+    }
+
+    fn claim_of(&self, account: Option<UserId>, p: &Presented<'_>) -> Claim {
+        let (near, wide) = self.limits.near(p.peer);
+        Claim {
+            account,
+            near,
+            wide,
+            each: 0,
+        }
+    }
+
+    fn cookie_account(&self, p: &Presented<'_>) -> Option<UserId> {
+        p.device
+            .and_then(|d| device::peek(&self.keys, d, self.clock.now()))
+    }
+
+    /// The account a known-browser cookie names, checked by its signature
+    /// and age alone, with no store read. For a web layer that keeps places
+    /// for known browsers (one at a time per account). It says nothing
+    /// about whether the cookie still works: a password change voids it
+    /// for signing in, not for this.
+    #[must_use]
+    pub fn known_browser(&self, cookie: &[u8]) -> Option<UserId> {
+        device::peek(&self.keys, cookie, self.clock.now())
     }
 
     pub(crate) fn report(
