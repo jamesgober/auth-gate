@@ -267,6 +267,17 @@ struct Waiter {
     before: Option<Instant>,
     /// Wakes this waiter alone: for a place handed to it, or pushed out.
     wake: Arc<Condvar>,
+    /// Places taken by anybody when it joined.
+    #[cfg(test)]
+    joined_at: u64,
+}
+
+impl Waiter {
+    /// A stranger with an address, not a known browser in any lane: the
+    /// one a strangers' turn is for.
+    fn stranger(&self) -> bool {
+        !self.known && !self.vouched && self.claim.client()
+    }
 }
 
 #[derive(Default)]
@@ -285,6 +296,13 @@ struct State {
     pushed_out: Vec<u64>,
     /// Waiters handed a place: it is in `holding` already, theirs.
     handed: Vec<u64>,
+    /// Places taken by anybody, ever.
+    #[cfg(test)]
+    taken: u64,
+    /// For each waiter handed a place: whether known, and how many places
+    /// others took between its joining and its own.
+    #[cfg(test)]
+    passed: Vec<(bool, u64)>,
 }
 
 /// Keeps `map` below `REMEMBERED`: drops what `stale` says is over, and
@@ -460,17 +478,18 @@ impl Cap {
     /// unless they had their share in a row, the account that used the
     /// fewest first places first; then the address that asked longest ago;
     /// then the earliest.
+    ///
+    /// A known browser that waits with the strangers of its address
+    /// (`vouched`) still goes before strangers, so it counts as a known
+    /// browser for the turns in a row, and a strangers' turn is never its.
     fn turn(&self, s: &State, now: Instant) -> Option<u64> {
         let fits = |w: &&Waiter| self.room(s, w.claim, w.known);
         let strangers_turn = s.known_in_a_row >= KNOWN_IN_A_ROW
-            && s.waiting
-                .iter()
-                .filter(fits)
-                .any(|w| !w.known && w.claim.client());
+            && s.waiting.iter().filter(fits).any(Waiter::stranger);
         s.waiting
             .iter()
             .filter(fits)
-            .filter(|w| !strangers_turn || !w.known)
+            .filter(|w| !strangers_turn || w.stranger())
             .min_by_key(|w| {
                 let used = if w.known {
                     used_lately(s, w.claim.account, now)
@@ -489,14 +508,21 @@ impl Cap {
             .map(|w| w.id)
     }
 
-    fn take(&self, s: &mut State, claim: Claim, known: bool) -> HashSlot<'_> {
-        Self::take_place(s, claim, known);
+    /// Takes a place for `claim` (as a known browser when `known`);
+    /// `first` when it goes before strangers: a known browser, or one that
+    /// waits with the strangers of its address.
+    fn take(&self, s: &mut State, claim: Claim, known: bool, first: bool) -> HashSlot<'_> {
+        Self::take_place(s, claim, known, first);
         self.slot(claim, known)
     }
 
-    fn take_place(s: &mut State, claim: Claim, known: bool) {
-        if known {
-            if s.waiting.iter().any(|w| !w.known && w.claim.client()) {
+    fn take_place(s: &mut State, claim: Claim, known: bool, first: bool) {
+        #[cfg(test)]
+        {
+            s.taken += 1;
+        }
+        if first {
+            if s.waiting.iter().any(Waiter::stranger) {
                 s.known_in_a_row += 1;
             }
         } else if claim.client() {
@@ -524,7 +550,9 @@ impl Cap {
                 break;
             };
             let w = s.waiting.swap_remove(i);
-            Self::take_place(s, w.claim, w.known);
+            #[cfg(test)]
+            s.passed.push((w.known, s.taken - w.joined_at));
+            Self::take_place(s, w.claim, w.known, w.known || w.vouched);
             s.handed.push(id);
             w.wake.notify_one();
         }
@@ -566,7 +594,7 @@ impl Cap {
         }
         // Straight in only when nobody waits who could take this place.
         if self.room(&s, claim, known) && self.turn(&s, now).is_none() {
-            return Some(self.take(&mut s, claim, known));
+            return Some(self.take(&mut s, claim, known, known));
         }
         if self.cap.wait.is_zero() {
             return self.refuse(&s);
@@ -611,7 +639,7 @@ impl Cap {
                     known = false;
                     vouched = true;
                     if self.room(&s, claim, false) && self.turn(&s, now).is_none() {
-                        return Some(self.take(&mut s, claim, false));
+                        return Some(self.take(&mut s, claim, false, true));
                     }
                 }
             }
@@ -688,6 +716,8 @@ impl Cap {
             came: now,
             before,
             wake: Arc::clone(&wake),
+            #[cfg(test)]
+            joined_at: s.taken,
         });
         (id, wake)
     }
@@ -1108,5 +1138,123 @@ mod tests {
         assert!(s.holding.iter().any(|(c, _)| *c == at(4)));
         assert!(!s.holding.iter().any(|(c, _)| *c == at(3)));
         assert!(s.waiting.is_empty());
+    }
+
+    /// A stranger at made-up IPv4 address `n`.
+    fn made_up(n: u32) -> Claim {
+        let mut near = [0; 17];
+        near[0] = 4;
+        near[1..5].copy_from_slice(&n.to_be_bytes());
+        Claim {
+            account: None,
+            near: Some(near),
+            wide: None,
+            each: 0,
+        }
+    }
+
+    /// A known browser of its own account, at its own address.
+    fn known_at(n: u32) -> Claim {
+        Claim {
+            account: Some(UserId::from_u128(u128::from(n))),
+            ..made_up(n)
+        }
+    }
+
+    /// Known browsers one after another while fifty threads try from a new
+    /// made-up address every time, with no pause: counted under the lock,
+    /// a known browser in line sees at most one place go to somebody else
+    /// (a strangers' turn after two known ones in a row) before its own.
+    #[test]
+    fn a_known_browser_in_line_lets_at_most_one_other_go_first() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let cap = Cap::new(HashCap::new(2));
+        let stop = AtomicBool::new(false);
+        let next = AtomicU32::new(1_000_000);
+        let hash = Duration::from_millis(30);
+        thread::scope(|sc| {
+            for _ in 0..50 {
+                sc.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        let claim = made_up(next.fetch_add(1, Ordering::Relaxed));
+                        if let Some(slot) = cap.acquire(claim) {
+                            thread::sleep(hash);
+                            drop(slot);
+                        }
+                    }
+                });
+            }
+            thread::sleep(hash * 8);
+            for n in 0..20 {
+                if let Some(slot) = cap.acquire(known_at(5_000 + n)) {
+                    thread::sleep(hash);
+                    drop(slot);
+                }
+                thread::sleep(hash / 2);
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        let s = lock(&cap.state);
+        let most = s
+            .passed
+            .iter()
+            .filter(|(known, _)| *known)
+            .map(|(_, n)| *n)
+            .max()
+            .unwrap_or(0);
+        println!("  most places to others while a known browser stood in line: {most}");
+        assert!(most <= 1, "{most} places to others first");
+    }
+
+    /// One address's known browsers of many accounts, some waiting as known
+    /// browsers and the rest with the strangers of their address: together
+    /// they go first at most two in a row while a stranger waits, so a
+    /// stranger from elsewhere gets the third place.
+    #[test]
+    fn known_browsers_of_one_address_in_both_lanes_leave_strangers_a_turn() {
+        let cap = Cap::new(HashCap::new(2));
+        let one = |n: u32| Claim {
+            account: Some(UserId::from_u128(u128::from(n))),
+            ..at(1)
+        };
+        // A known browser and a stranger of address 1 hold both places.
+        let known = cap.acquire(one(1)).unwrap();
+        let other = cap.acquire(at(1)).unwrap();
+        // The known lane of address 1 fills, then its known browsers wait
+        // with its strangers, ahead of them.
+        let (_, _w2) = {
+            let mut s = lock(&cap.state);
+            Cap::join(&mut s, one(2), true, true, false, Instant::now(), None)
+        };
+        let (_, _w3) = {
+            let mut s = lock(&cap.state);
+            Cap::join(&mut s, one(3), false, false, true, Instant::now(), None)
+        };
+        let (_, _w4) = {
+            let mut s = lock(&cap.state);
+            Cap::join(&mut s, one(4), true, true, false, Instant::now(), None)
+        };
+        let (_, _w5) = {
+            let mut s = lock(&cap.state);
+            Cap::join(&mut s, one(5), false, false, true, Instant::now(), None)
+        };
+        let (stranger, _ws) = cap.enqueue(at(9));
+        drop(known);
+        drop(other);
+        // Two places went to address 1 in a row; the next is the stranger's.
+        let (a, b) = {
+            let s = lock(&cap.state);
+            (s.holding[0], s.holding[1])
+        };
+        let released = [a, b];
+        for (c, k) in released {
+            cap.free(c, k);
+        }
+        let s = lock(&cap.state);
+        assert!(
+            s.handed.contains(&stranger),
+            "the stranger had no turn: {:?}",
+            s.holding
+        );
     }
 }

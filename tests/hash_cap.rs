@@ -111,7 +111,6 @@ fn log() -> std::sync::MutexGuard<'static, Log> {
 struct Seen {
     longest_hash: Duration,
     longest_give: Duration,
-    most_before: usize,
 }
 
 impl Seen {
@@ -145,7 +144,6 @@ fn seen() -> Seen {
     Seen {
         longest_hash,
         longest_give,
-        most_before,
     }
 }
 
@@ -364,14 +362,10 @@ fn made_up_addresses_fill_the_line_but_not_for_known_browsers() {
     let record = seen();
     assert_eq!(busy, 0, "a known browser was refused");
     // A known browser goes next, unless two known ones just went in a row:
-    // at most one stranger before it, and one more given its place at the
-    // moment it came. So at most two hashes as they really ran, and a
+    // at most one stranger before it once it stands in line (counted under
+    // the lock in the cap's own tests), and one more given its place while
+    // it was on its way in. So at most two hashes as they really ran, and a
     // wake-up.
-    assert!(
-        record.most_before <= 2,
-        "{} places to others first",
-        record.most_before
-    );
     assert!(longest < record.hashes(2), "{longest:?}");
 }
 
@@ -390,11 +384,6 @@ fn a_flood_that_never_pauses_keeps_no_place_from_being_given_back() {
         record.longest_give < HASH / 2,
         "a place took {:?} to give back",
         record.longest_give
-    );
-    assert!(
-        record.most_before <= 2,
-        "{} places to others first",
-        record.most_before
     );
     assert!(longest < record.hashes(2), "{longest:?}");
 }
