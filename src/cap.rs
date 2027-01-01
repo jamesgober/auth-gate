@@ -25,7 +25,7 @@ use crate::sync::{Condvar, Mutex, MutexGuard};
 /// 1. Two lanes. Known browsers (a signed cookie whose account has a first
 ///    place left) wait in one, everybody else in the other. A known browser
 ///    that finds no room in the known lane waits in the other lane as one
-///    more stranger of its address. New accounts hold at most half the places
+///    more stranger of its address, one that asked just now. New accounts hold at most half the places
 ///    that aren't kept and wait in at most half the other lane, and always
 ///    find that half.
 /// 2. A freed place goes to the first in line who can take it: new accounts
@@ -37,8 +37,8 @@ use crate::sync::{Condvar, Mutex, MutexGuard};
 ///    an IPv6 /48 holds at most a quarter of the places (at least one), with
 ///    the same share of the line. First among known browsers is the account
 ///    that used the fewest first places lately; among the others, the one
-///    whose network (the IPv4 address, the IPv6 /48) asked longest ago; then
-///    whoever came first. Where the known lane
+///    whose network (the IPv4 address, the IPv6 /48) had asked longest ago
+///    when it came; then whoever came first. Where the known lane
 ///    or a share of it is full, a known browser whose account used fewer
 ///    first places pushes out the one that used the most. Where the other
 ///    lane is full, a newcomer whose network asked longer ago pushes out the
@@ -75,7 +75,7 @@ use crate::sync::{Condvar, Mutex, MutexGuard};
 /// and past that one place and two seats in the other lane. With 50 ms a
 /// hash and nobody else asking, of 30 people signing in within two to three
 /// seconds nearly all get in without a `Busy`; within one second a few may
-/// be told `Busy` (about 1 in the mean). While a flood fills the other lane,
+/// be told `Busy` (fewer than 1 in the mean). While a flood fills the other lane,
 /// only the known lane is theirs: of 30 people within two seconds about 3
 /// are told `Busy`, and their pages try again. What limits them is the
 /// seats in line: a line of 16 gives each address four seats in each lane,
@@ -300,7 +300,9 @@ struct Waiter {
     known: bool,
     /// When it came.
     came: Instant,
-    /// When its network asked before that, if lately.
+    /// Its rank in the other lane, fixed when it came: when its network
+    /// asked before that, if lately, or the moment it came for a known
+    /// browser without room in the known lane.
     before: Option<Instant>,
     /// Wakes this waiter alone: for a place handed to it, or pushed out.
     wake: Arc<Condvar>,
@@ -527,14 +529,10 @@ impl Cap {
             .filter(|t| now.duration_since(*t) < RECENT)
     }
 
-    /// A waiter's rank: when its network asked before it came, or later if
-    /// the network asked again while it waits. A network that keeps asking
-    /// always has the newest.
-    fn waiter_rank(s: &State, w: &Waiter, now: Instant) -> Option<Instant> {
-        match Self::rank(s, w.claim, now) {
-            Some(t) if t > w.came => Some(t),
-            _ => w.before.filter(|t| now.duration_since(*t) < RECENT),
-        }
+    /// A waiter's rank, fixed when it came, so that standing in line never
+    /// moves it ahead of somebody or behind.
+    const fn waiter_rank(w: &Waiter) -> Option<Instant> {
+        w.before
     }
 
     /// Whose turn it is among those waiting who could take a place now:
@@ -556,20 +554,15 @@ impl Cap {
     /// The order in line, first first: new accounts (while below their
     /// share of the places), then known browsers, then the others; among
     /// known browsers the account that used the fewest first places lately;
-    /// then the network that asked longest ago; then whoever came first.
+    /// then the network that had asked longest ago when it came (a known
+    /// browser past the known lane as if just now); then whoever came first.
     fn order(s: &State, w: &Waiter, now: Instant) -> (bool, bool, Duration, Option<Instant>, u64) {
         let used = if w.known {
             used_lately(s, w.claim.account, now)
         } else {
             Duration::ZERO
         };
-        (
-            w.claim.client(),
-            !w.known,
-            used,
-            Self::waiter_rank(s, w, now),
-            w.id,
-        )
+        (w.claim.client(), !w.known, used, Self::waiter_rank(w), w.id)
     }
 
     /// In tests, before a place is taken for `claim`: a waiter that could
@@ -608,7 +601,7 @@ impl Cap {
             })
             .collect();
         let rested = |w: &Waiter| used_lately(s, w.claim.account, now) <= FIRST_BACK;
-        let fresh = |w: &Waiter| Self::waiter_rank(s, w, now).is_none();
+        let fresh = |w: &Waiter| Self::waiter_rank(w).is_none();
         let later: Vec<(u64, bool, bool)> = taker
             .map(|t| {
                 fits.iter()
@@ -730,7 +723,7 @@ impl Cap {
     /// a place in line. Every rule of the cap is here, with no thread and
     /// no clock of its own, so the rules can be tested step by step.
     fn arrive(&self, s: &mut State, claim: Claim, now: Instant) -> Arrival {
-        let mine = Self::rank(s, claim, now);
+        let mut mine = Self::rank(s, claim, now);
         if let Some(n) = claim.network() {
             make_room(&mut s.tried, |t| now.duration_since(t) >= RECENT);
             s.tried.insert(n, now);
@@ -753,9 +746,10 @@ impl Cap {
             return self.refuse(s);
         }
         // Without room in the known lane a known browser waits in the other
-        // lane, as one more stranger of its address.
+        // lane, as one more stranger of its address that asked just now.
         if known && !self.known_lane_room(s, claim, used, now) {
             known = false;
+            mine = Some(now);
             if self.room(s, claim, false) && self.turn(s, now).is_none() {
                 #[cfg(test)]
                 self.count_passes(s, claim, None, now);
@@ -779,11 +773,11 @@ impl Cap {
                 // that half.
                 let ups = s.waiting.iter().filter(|w| w.claim.sign_up()).count();
                 if ups >= self.cap.sign_up_line()
-                    || (others >= line && !self.push_last(s, true, None, now))
+                    || (others >= line && !Self::push_last(s, true, None))
                 {
                     return self.refuse(s);
                 }
-            } else if others >= line && !self.push_last(s, false, mine, now) {
+            } else if others >= line && !Self::push_last(s, false, mine) {
                 return self.refuse(s);
             }
         }
@@ -893,12 +887,12 @@ impl Cap {
     /// it, its network having asked more recently; for a new account below
     /// its half, always. So networks trying in a circle can't keep the line
     /// to themselves, and new accounts keep their half.
-    fn push_last(&self, s: &mut State, sign_up: bool, mine: Option<Instant>, now: Instant) -> bool {
+    fn push_last(s: &mut State, sign_up: bool, mine: Option<Instant>) -> bool {
         let last = s
             .waiting
             .iter()
             .filter(|w| w.stranger())
-            .map(|w| (Self::waiter_rank(s, w, now), w.id))
+            .map(|w| (Self::waiter_rank(w), w.id))
             .max();
         match last {
             Some((at, out)) if sign_up || at.is_some_and(|at| mine.is_none_or(|m| m < at)) => {
@@ -1506,8 +1500,10 @@ mod tests {
     /// of them that went to known browsers waiting in the other lane, and
     /// when it came, how many stood ahead of it in the other lane and how
     /// many of those counted as fresh. Prints them, and gives back the
-    /// most places to others.
-    fn sixteen_in_a_circle(hash: u64) -> usize {
+    /// most places to others, how many were told `Busy`, and how many saw
+    /// more places go to others than three for each fresh one ahead of it
+    /// and two more.
+    fn sixteen_in_a_circle(hash: u64) -> (usize, u32, u32) {
         let cap = Cap::new(HashCap::new(2));
         let base = Instant::now();
         let ms = |t: u64| base + Duration::from_millis(t);
@@ -1521,7 +1517,7 @@ mod tests {
         let mut new: Vec<(u64, usize, usize, usize, usize)> = Vec::new();
         let mut answers: Vec<String> = Vec::new();
         let mut overflow = 0usize;
-        let mut most = 0;
+        let (mut most, mut busy, mut broken) = (0, 0, 0);
         let thread_of = |who: usize| who < 16;
         let mut t_new = 800;
         loop {
@@ -1562,6 +1558,7 @@ mod tests {
                         holds.push((t + hash, claim, false, 16 + i));
                     }
                     Arrival::Refused => {
+                        busy += 1;
                         answers.push("BUSY at the door".to_string());
                         new.push((t, takes, overflow, 0, 0));
                     }
@@ -1575,7 +1572,7 @@ mod tests {
                             .collect();
                         let fresh = ahead
                             .iter()
-                            .filter(|w| Cap::waiter_rank(&s, w, ms(t)).is_none())
+                            .filter(|w| Cap::waiter_rank(w).is_none())
                             .count();
                         new.push((t, takes, overflow, ahead.len(), fresh));
                         answers.push(String::new());
@@ -1611,6 +1608,8 @@ mod tests {
                     let (_, takes, over, ahead, fresh) = new[who - 16];
                     let others = s.takes.len() - takes;
                     most = most.max(others);
+                    busy += 1;
+                    broken += u32::from(others > 3 * fresh + 2);
                     answers[who - 16] = format!(
                         "BUSY out of time, {others} places to others ({} to known browsers \
                          in the other lane), {ahead} ahead when it came, {fresh} of them fresh",
@@ -1643,6 +1642,8 @@ mod tests {
                     let (came, takes, over, ahead, fresh) = new[who - 16];
                     let others = s.takes.len() - takes - usize::from(got);
                     most = most.max(others);
+                    busy += u32::from(!got);
+                    broken += u32::from(others > 3 * fresh + 2);
                     answers[who - 16] = format!(
                         "{} after {} ms, {others} places to others ({} to known browsers in \
                          the other lane), {ahead} ahead when it came, {fresh} of them fresh",
@@ -1660,15 +1661,19 @@ mod tests {
         for (i, a) in answers.iter().enumerate() {
             println!("    new browser {i}: {a}");
         }
-        most
+        (most, busy, broken)
     }
 
-    /// The circle of sixteen at four hash times, printed.
+    /// The circle of sixteen at four hash times: every new browser gets in,
+    /// and none sees more than three places go to others for each fresh
+    /// one ahead of it, and two more. Known browsers waiting in the other
+    /// lane stand behind everybody fresh, however long they wait.
     #[test]
     fn sixteen_known_browsers_in_a_circle() {
         for hash in [50, 90, 130, 200] {
-            let most = sixteen_in_a_circle(hash);
-            println!("  {hash} ms: most places to others {most}");
+            let (most, busy, broken) = sixteen_in_a_circle(hash);
+            println!("  {hash} ms: most places to others {most}, {busy} busy");
+            assert_eq!((busy, broken), (0, 0), "{hash} ms a hash");
         }
     }
 
@@ -1770,8 +1775,10 @@ mod tests {
             PlainBare,
         }
 
+        /// One thing that happens: a try comes, a place is freed, a waiter
+        /// gives up, or the clock moves on so many milliseconds.
         #[derive(Clone, Copy, Debug)]
-        enum Step {
+        pub(super) enum Step {
             Come(Who),
             Free(usize),
             GiveUp(usize),
@@ -1788,9 +1795,10 @@ mod tests {
             pub(super) kept: u16,
             pub(super) line: u16,
             pub(super) who: Vec<Who>,
+            /// Clock steps, in milliseconds.
             pub(super) later: Vec<u64>,
-            /// Lines to start from, each as the tries that make it.
-            pub(super) starts: Vec<Vec<Who>>,
+            /// Lines to start from, each as the steps that make it.
+            pub(super) starts: Vec<Vec<Step>>,
             /// Every order, this many steps from each start.
             pub(super) steps: usize,
             /// Random walks: how many, how long, the first seed.
@@ -1822,6 +1830,11 @@ mod tests {
             run: u8,
             /// When each network asked, lately: the model's own record.
             asked: HashMap<[u8; 17], Vec<Instant>>,
+            /// Waiting in the other lane: known browsers that found no room
+            /// in theirs, and tries whose network hadn't asked lately (or
+            /// that have none) when they came.
+            overflow: Vec<u64>,
+            fresh: Vec<u64>,
         }
 
         struct World<'a> {
@@ -1935,6 +1948,8 @@ mod tests {
 
             fn step(&mut self, n: &mut Node, step: Step, path: &[Step], from: &str) {
                 n.now += Duration::from_millis(1);
+                let before: Vec<(u64, Claim)> =
+                    n.s.waiting.iter().map(|w| (w.id, w.claim)).collect();
                 let takes = n.s.takes.len();
                 let in_a_row = n.s.known_in_a_row;
                 match step {
@@ -1942,8 +1957,20 @@ mod tests {
                         let now = n.now;
                         let claim = self.claim(&mut n.s, who, now);
                         let owed = self.door_owed(n, claim);
+                        let fresh = net(claim).is_none_or(|k| !n.asked.contains_key(&k));
+                        // A new account of its own, or one with a first
+                        // place left: a known browser when it comes.
+                        let known = matches!(who, Who::Known(_) | Who::Tired(_) | Who::KnownBare);
                         match self.cap.arrive(&mut n.s, claim, now) {
                             Arrival::In(_) => self.ends[0] += 1,
+                            Arrival::Waits(id, _, false) if claim.client() => {
+                                self.ends[1] += 1;
+                                if known {
+                                    n.overflow.push(id);
+                                } else if fresh {
+                                    n.fresh.push(id);
+                                }
+                            }
                             Arrival::Waits(..) => self.ends[1] += 1,
                             Arrival::Refused => {
                                 self.ends[2] += 1;
@@ -1971,17 +1998,48 @@ mod tests {
                         n.s.over.remove(&ids[i]);
                         n.s.overtaken.remove(&ids[i]);
                     }
-                    Step::Later(secs) => {
-                        // Nobody waits longer than `wait`, a second: by the
-                        // time the clock has moved 2 seconds or more every
-                        // wait has run out, so the line is empty first.
-                        let ids: Vec<u64> = n.s.waiting.iter().map(|w| w.id).collect();
+                    Step::Later(ms) => {
+                        // Nobody waits longer than `wait`: every wait that
+                        // runs out by then ends first.
+                        let by = n.now + Duration::from_millis(ms);
+                        let ids: Vec<u64> =
+                            n.s.waiting
+                                .iter()
+                                .filter(|w| by.duration_since(w.came) >= self.cap.cap.wait)
+                                .map(|w| w.id)
+                                .collect();
                         for id in ids {
                             let _ = self.cap.leave(&mut n.s, id);
                             n.s.over.remove(&id);
                             n.s.overtaken.remove(&id);
                         }
-                        n.now += Duration::from_secs(secs);
+                        n.now = by;
+                    }
+                }
+                // A known browser in the other lane never takes a place
+                // there while somebody fresh who could have taken it waits.
+                for id in n.s.handed.clone() {
+                    let Some(&(_, taker)) = before.iter().find(|(w, _)| *w == id) else {
+                        continue;
+                    };
+                    if !n.overflow.contains(&id) {
+                        continue;
+                    }
+                    let mut without = n.s.clone();
+                    if let Some(i) = without.holding.iter().position(|h| *h == (taker, false)) {
+                        without.holding.swap_remove(i);
+                    }
+                    let passed = n.s.waiting.iter().any(|w| {
+                        !w.known
+                            && n.fresh.contains(&w.id)
+                            && self.cap.room(&without, w.claim, false)
+                    });
+                    if passed {
+                        self.fault(
+                            "a known browser took a place in the other lane from somebody fresh",
+                            path,
+                            from,
+                        );
                     }
                 }
                 let now = n.now;
@@ -2005,6 +2063,9 @@ mod tests {
                     n.s.over.remove(&id);
                     n.s.overtaken.remove(&id);
                 }
+                let waiting: Vec<u64> = n.s.waiting.iter().map(|w| w.id).collect();
+                n.overflow.retain(|id| waiting.contains(id));
+                n.fresh.retain(|id| waiting.contains(id));
                 for &(first, client, fits) in &n.s.takes[takes..] {
                     if client {
                         n.run = if first && fits { n.run + 1 } else { 0 };
@@ -2149,7 +2210,7 @@ mod tests {
                 times.extend(n.asked.values().flatten().copied());
                 for w in &s.waiting {
                     times.push(w.came);
-                    times.extend(w.before.filter(|t| recent(*t)));
+                    times.extend(w.before);
                     if let Some(e) = w.claim.account.and_then(|a| s.used_up.get(&a)) {
                         times.push(*e);
                     }
@@ -2186,7 +2247,9 @@ mod tests {
                         u64::from(w.known),
                         r(&w.came),
                         u64::from(recent(w.came)),
-                        w.before.filter(|t| recent(*t)).as_ref().map_or(0, r),
+                        w.before.as_ref().map_or(0, r),
+                        u64::from(n.overflow.contains(&w.id)),
+                        u64::from(n.fresh.contains(&w.id)),
                         used.map_or(0, r),
                         used.map_or(3, class),
                         u64::from(s.over.get(&w.id).copied().unwrap_or(0).min(9)),
@@ -2270,12 +2333,6 @@ mod tests {
         /// Runs one setting.
         pub(super) fn run(set: &Setting) -> Seen {
             let cap = Cap::new(HashCap::new(set.places).kept(set.kept).line(set.line));
-            assert!(
-                set.later
-                    .iter()
-                    .all(|s| Duration::from_secs(*s) > cap.cap.wait),
-                "a clock step must be longer than the wait"
-            );
             let mut world = World {
                 cap: &cap,
                 set,
@@ -2292,14 +2349,16 @@ mod tests {
                 now: Instant::now(),
                 run: 0,
                 asked: HashMap::new(),
+                overflow: Vec::new(),
+                fresh: Vec::new(),
             };
             let mut starts = Vec::new();
-            for tries in &set.starts {
+            for steps in &set.starts {
                 let mut n = empty.clone();
                 let mut path = Vec::new();
-                for who in tries {
-                    path.push(Step::Come(*who));
-                    world.step(&mut n, Step::Come(*who), &path, "a start");
+                for step in steps {
+                    path.push(*step);
+                    world.step(&mut n, *step, &path, "a start");
                 }
                 starts.push(n);
             }
@@ -2331,12 +2390,30 @@ mod tests {
     /// Lines to start from, for 2 or more places: known browsers of two
     /// addresses with full shares, a stranger and a new account; the same
     /// with a full other lane; two /48s roaming; strangers holding the
-    /// places.
-    fn starts() -> Vec<Vec<rules::Who>> {
-        use rules::Who::*;
+    /// places; a full known lane with a known browser past it, whose
+    /// address asked long enough ago to be old when it comes or while it
+    /// stands.
+    fn starts() -> Vec<Vec<rules::Step>> {
+        use rules::{Step::*, Who::*};
+        let tries = |all: Vec<rules::Who>| all.into_iter().map(Come).collect::<Vec<_>>();
+        // A full known lane, and a known browser of address 1 past it, whose
+        // address last asked 2.1 s before (aged when it comes) or 1.4 s
+        // before (ageing while it stands).
+        let overflow = |gap: usize| {
+            let mut all = vec![Come(Known(1)), Come(Known(2))];
+            all.extend((0..gap).map(|_| Later(700)));
+            all.extend(tries(vec![
+                Known(2),
+                Known(2),
+                KnownBare,
+                KnownBare,
+                Known(1),
+            ]));
+            all
+        };
         vec![
             vec![],
-            vec![
+            tries(vec![
                 Known(1),
                 Known(2),
                 Known(1),
@@ -2345,8 +2422,8 @@ mod tests {
                 Known(2),
                 Plain(3),
                 SignUp,
-            ],
-            vec![
+            ]),
+            tries(vec![
                 Known(1),
                 Known(2),
                 Known(1),
@@ -2355,9 +2432,16 @@ mod tests {
                 Plain(3),
                 Plain(4),
                 SignUp,
-            ],
-            vec![Known(1), Known(2), Roam(21), Roam(21), Roam(22), Roam(22)],
-            vec![
+            ]),
+            tries(vec![
+                Known(1),
+                Known(2),
+                Roam(21),
+                Roam(21),
+                Roam(22),
+                Roam(22),
+            ]),
+            tries(vec![
                 Plain(1),
                 Plain(3),
                 Known(1),
@@ -2365,7 +2449,13 @@ mod tests {
                 Tired(1),
                 SignUp,
                 SignUp,
-            ],
+            ]),
+            overflow(3),
+            {
+                let mut ageing = overflow(2);
+                ageing.push(Later(700));
+                ageing
+            },
         ]
     }
 
@@ -2394,7 +2484,7 @@ mod tests {
             kept,
             line,
             who,
-            later: vec![2, 60],
+            later: vec![700, 2_000, 60_000],
             starts: starts(),
             steps: if wide { 6 } else { 4 },
             walks: match (wide, release) {

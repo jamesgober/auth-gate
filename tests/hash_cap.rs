@@ -99,14 +99,17 @@ fn timeline(places: usize) {
 /// Every honest try, in order: how long it took, the places others took
 /// while it stood in line, and for a `Busy` what it was by its time: at the
 /// door (no wait), out of time (the whole wait), or pushed out (between).
-fn each_try(wait: Duration) {
+/// Gives back the most places to others any try saw.
+fn each_try(wait: Duration) -> usize {
     let log = log();
+    let mut most = 0;
     for (i, &(start, end, got)) in log.asked.iter().enumerate() {
         let others = log
             .holds
             .iter()
             .filter(|(a, _)| !log.honest_holds.contains(a) && *a > start && *a < end)
             .count();
+        most = most.max(others);
         let w = end - start;
         let what = if got {
             "in"
@@ -122,6 +125,7 @@ fn each_try(wait: Duration) {
             w.as_millis()
         );
     }
+    most
 }
 
 thread_local! {
@@ -972,9 +976,13 @@ fn strangers_get_a_place_while_known_browsers_keep_coming() {
     let (busy, longest) = report("sixteen known browsers in a circle: new browsers", &waits);
     // The new browsers come from 10.0.195.80 on, one address each, none of
     // which asked before; the known browsers from 10.0.31.64 on.
-    each_try(Duration::from_secs(1));
+    let others = each_try(Duration::from_secs(1));
     let record = seen();
     assert_eq!(busy, 0);
+    // Nobody fresh stands ahead of a new browser, so at most 2 places go to
+    // others first. A place counts from when its thread woke with it, so
+    // the 2 places handed just before a new browser came may count too.
+    assert!(others <= 4, "{others} places to others");
     // Every third place goes to a stranger: with 2 places, a hash and a
     // half as they really ran, and room for the rest.
     assert!(longest < record.hashes(4), "{longest:?}");

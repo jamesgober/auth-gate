@@ -9,9 +9,10 @@ import sys
 CAP = pathlib.Path("src/cap.rs")
 
 TURNED_AWAY = "turned away while somebody behind it holds a seat"
+FROM_FRESH = "a known browser took a place in the other lane from somebody fresh"
 
 # (what, the code as it is, the code with the fault, the model's message
-# that must come with it)
+# that must come with it). A plant of several changes gives lists.
 PLANTS = [
     (
         "no turn for the others",
@@ -39,14 +40,14 @@ PLANTS = [
     ),
     (
         "a full other lane spares known browsers waiting there",
-        "            .filter(|w| w.stranger())\n            .map(|w| (Self::waiter_rank(s, w, now), w.id))",
-        "            .filter(|w| w.stranger() && w.claim.account.is_none())\n            .map(|w| (Self::waiter_rank(s, w, now), w.id))",
+        "            .filter(|w| w.stranger())\n            .map(|w| (Self::waiter_rank(w), w.id))",
+        "            .filter(|w| w.stranger() && w.claim.account.is_none())\n            .map(|w| (Self::waiter_rank(w), w.id))",
         TURNED_AWAY,
     ),
     (
         "the order leaves out when the network asked",
-        "            Self::waiter_rank(s, w, now),\n            w.id,",
-        "            None::<Instant>,\n            w.id,",
+        "(w.claim.client(), !w.known, used, Self::waiter_rank(w), w.id)",
+        "(w.claim.client(), !w.known, used, None::<Instant>, w.id)",
         "a stranger went behind one who came later",
     ),
     (
@@ -54,6 +55,45 @@ PLANTS = [
         "self.wide.or(self.near).filter(|_| self.client())",
         "self.near.filter(|_| self.client())",
         TURNED_AWAY,
+    ),
+    (
+        "a known browser past the known lane keeps its address's rank",
+        "            mine = Some(now);\n",
+        "",
+        FROM_FRESH,
+    ),
+    (
+        "ranks that age in line, as the order was before",
+        [
+            "    const fn waiter_rank(w: &Waiter) -> Option<Instant> {\n        w.before\n    }",
+            "(w.claim.client(), !w.known, used, Self::waiter_rank(w), w.id)",
+            "let fresh = |w: &Waiter| Self::waiter_rank(w).is_none();",
+            "    fn push_last(s: &mut State, sign_up: bool, mine: Option<Instant>) -> bool {",
+            ".map(|w| (Self::waiter_rank(w), w.id))",
+            "!Self::push_last(s, true, None))",
+            "!Self::push_last(s, false, mine)",
+            "            mine = Some(now);\n",
+            "let mut mine = Self::rank(s, claim, now);",
+            ".filter(|w| Cap::waiter_rank(w).is_none())",
+        ],
+        [
+            "    fn waiter_rank(s: &State, w: &Waiter, now: Instant) -> Option<Instant> {\n"
+            "        match Self::rank(s, w.claim, now) {\n"
+            "            Some(t) if t > w.came => Some(t),\n"
+            "            _ => w.before.filter(|t| now.duration_since(*t) < RECENT),\n"
+            "        }\n"
+            "    }",
+            "(w.claim.client(), !w.known, used, Self::waiter_rank(s, w, now), w.id)",
+            "let fresh = |w: &Waiter| Self::waiter_rank(s, w, now).is_none();",
+            "    fn push_last(&self, s: &mut State, sign_up: bool, mine: Option<Instant>, now: Instant) -> bool {",
+            ".map(|w| (Self::waiter_rank(s, w, now), w.id))",
+            "!self.push_last(s, true, None, now))",
+            "!self.push_last(s, false, mine, now)",
+            "",
+            "let mine = Self::rank(s, claim, now);",
+            ".filter(|w| Cap::waiter_rank(&s, w, ms(t)).is_none())",
+        ],
+        FROM_FRESH,
     ),
 ]
 
@@ -65,10 +105,15 @@ def main() -> int:
     missed = []
     try:
         for what, good, bad, meant in PLANTS:
-            if original.count(good) != 1:
-                print(f"cannot plant '{what}': the code is not there once")
-                return 2
-            CAP.write_text(original.replace(good, bad), encoding="utf-8")
+            goods = good if isinstance(good, list) else [good]
+            bads = bad if isinstance(bad, list) else [bad]
+            planted = original
+            for g, b in zip(goods, bads):
+                if planted.count(g) != 1:
+                    print(f"cannot plant '{what}': {g[:60]!r} is not there once")
+                    return 2
+                planted = planted.replace(g, b)
+            CAP.write_text(planted, encoding="utf-8")
             built = subprocess.run(TEST + ["--no-run"], check=False)
             if built.returncode != 0:
                 print(f"'{what}' does not build")
