@@ -631,6 +631,14 @@ impl AuthGate {
         self.lim.hash_cap()
     }
 
+    /// Before a sign-in's body is read: `Some(pause)` when the try would be
+    /// told `Busy` even from a new address (see
+    /// [`SignInLimits::refuse_early`]).
+    #[must_use]
+    pub fn refuse_early(&self, p: &Presented<'_>) -> Option<Duration> {
+        self.lim.refuse_early(p)
+    }
+
     /// The account a known-browser cookie names, by its signature and age
     /// alone (see [`SignInLimits::known_browser`]).
     #[must_use]

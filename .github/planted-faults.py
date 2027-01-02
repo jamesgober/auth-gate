@@ -11,6 +11,7 @@ CAP = pathlib.Path("src/cap.rs")
 TURNED_AWAY = "turned away while somebody behind it holds a seat"
 FROM_FRESH = "a known browser took a place in the other lane from somebody fresh"
 KNOWN_REFUSED = "a known browser refused while one ranked behind it waits"
+EARLY = "refused early where somebody new gets a place or a seat"
 
 # (what, the code as it is, the code with the fault, the model's message
 # that must come with it). A plant of several changes gives lists.
@@ -70,6 +71,18 @@ PLANTS = [
         KNOWN_REFUSED,
     ),
     (
+        "refused early while somebody in line could be pushed out",
+        "                .any(|w| w.stranger() && Self::waiter_rank(w).is_some())\n",
+        "                .any(|w| w.stranger() && Self::waiter_rank(w).is_some() && false)\n",
+        EARLY,
+    ),
+    (
+        "refused early while the other lane has a seat",
+        "        others >= usize::from(self.cap.line)\n",
+        "        others + 1 >= usize::from(self.cap.line)\n",
+        EARLY,
+    ),
+    (
         "ranks that age in line, as the order was before",
         [
             "    const fn waiter_rank(w: &Waiter) -> Option<Instant> {\n        w.before\n    }",
@@ -82,6 +95,7 @@ PLANTS = [
             "            mine = Some(mine.unwrap_or_else(|| now.checked_sub(RECENT).unwrap_or(now)));\n",
             "let mut mine = Self::rank(s, claim, now);",
             ".filter(|w| Cap::waiter_rank(w).is_none())",
+            ".any(|w| w.stranger() && Self::waiter_rank(w).is_some())",
         ],
         [
             "    fn waiter_rank(s: &State, w: &Waiter, now: Instant) -> Option<Instant> {\n"
@@ -99,6 +113,7 @@ PLANTS = [
             "",
             "let mine = Self::rank(s, claim, now);",
             ".filter(|w| Cap::waiter_rank(&s, w, ms(t)).is_none())",
+            ".any(|w| w.stranger() && Self::waiter_rank(s, w, now).is_some())",
         ],
         FROM_FRESH,
     ),
